@@ -316,6 +316,60 @@ fn dry_run_changes_nothing() {
     assert!(text.contains("would encode"), "{text}");
 }
 
+/// An LRCLIB that never answers.
+struct Offline(std::sync::atomic::AtomicUsize);
+
+impl korg::lyrics::LyricsApi for Offline {
+    fn get(&self, _: &korg::audio::TrackInfo) -> anyhow::Result<Option<serde_json::Value>> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        anyhow::bail!("LRCLIB get: connection refused")
+    }
+    fn search(&self, _: &korg::audio::TrackInfo) -> anyhow::Result<Option<serde_json::Value>> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        anyhow::bail!("LRCLIB search: connection refused")
+    }
+}
+
+/// Without network the lyrics step stops after a few failures instead of trying every track.
+#[test]
+fn lyrics_step_gives_up_when_lrclib_is_unreachable() {
+    if !tools_available() {
+        return;
+    }
+    let fx = Fixture::new();
+    let one = fx.source.join("Test Artist/2002 - Multi/CD1/01. One.flac");
+    let many = fx.source.join("Test Artist/Many");
+    fs::create_dir_all(&many).unwrap();
+    for i in 1..=9 {
+        fs::copy(&one, many.join(format!("{i:02}.flac"))).unwrap();
+    }
+    let ui = korg::ui::Ui::new(false);
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let api = Offline(std::sync::atomic::AtomicUsize::new(0));
+    let state = fx.root.path().join("state");
+    let mut pipeline = korg::pipeline::Pipeline::new(&ui, &cancel, &api, state.join("renames.json"));
+    pipeline.misses = state.join("misses.json");
+    let mut steps = korg::pipeline::Steps::none();
+    steps.lyrics = true;
+    let options = korg::pipeline::Options {
+        source: fx.source.clone(),
+        dest: fx.dest.clone(),
+        steps,
+        jobs: 1,
+        allow_duration_mismatch: false,
+        rescan_gain: false,
+        lyrics_retry_days: 7,
+        bitrate: 160,
+        fix: false,
+        dry_run: false,
+        opusenc: None,
+        rsgain: None,
+    };
+    assert_eq!(pipeline.run(&options).unwrap(), korg::pipeline::Outcome::Errors);
+    // Five tracks get one failed request each; the other four are not tried.
+    assert_eq!(api.0.load(std::sync::atomic::Ordering::SeqCst), 5);
+}
+
 /// White noise, which has content up to the Nyquist frequency like a real recording.
 fn noise_wav(path: &Path, seconds: f64) {
     let rate = 44_100u32;

@@ -30,6 +30,8 @@ use crate::ui::Ui;
 
 pub const REPORT_NAME: &str = "korg-report.json";
 const LYRICS_PAUSE: Duration = Duration::from_millis(200);
+/// LRCLIB failures in a row after which the lyrics step gives up for this run.
+const LYRICS_MAX_FAILURES: usize = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Steps {
@@ -326,8 +328,21 @@ impl<'a> Pipeline<'a> {
         let mut misses = MissCache::load(&self.misses, max_age);
         let bar = self.ui.bar(tracks.len() as u64, "lyrics");
         let (mut existing, mut downloaded, mut missing, mut recent) = (0, 0, 0, 0);
-        for track in tracks {
+        let mut failures_in_a_row = 0;
+        for (index, track) in tracks.iter().enumerate() {
             if self.cancelled() {
+                break;
+            }
+            if failures_in_a_row >= LYRICS_MAX_FAILURES {
+                // Without network every track would fail after its own retries, for hours.
+                self.fail(
+                    "Lyrics",
+                    source,
+                    format!(
+                        "LRCLIB failed {LYRICS_MAX_FAILURES} times in a row: skipped the remaining {} tracks, the next run looks them up",
+                        tracks.len() - index
+                    ),
+                );
                 break;
             }
             bar.inc(1);
@@ -347,7 +362,15 @@ impl<'a> Pipeline<'a> {
                 }
                 continue;
             }
-            match lyrics::fetch_lyrics(track, &audio::read_info, self.api, &mut misses) {
+            let result = lyrics::fetch_lyrics(track, &audio::read_info, self.api, &mut misses);
+            match &result {
+                Err(err) if lyrics::is_service_error(err) => failures_in_a_row += 1,
+                Ok(result) if result.status == Status::Downloaded || result.status == Status::NotFound => {
+                    failures_in_a_row = 0;
+                }
+                _ => {}
+            }
+            match result {
                 Ok(result) => {
                     if result.removed_untimed {
                         self.ui.warn(format!("removed LRC without timestamps: {key}"));

@@ -222,6 +222,21 @@ fn best_of(records: &Option<Value>, track: &TrackInfo) -> Option<String> {
     best.map(|item| field(item, "syncedLyrics").to_string())
 }
 
+/// Marks an error that came from talking to LRCLIB rather than from the local track, so the
+/// caller can stop after several in a row (no network) instead of trying every track.
+#[derive(Debug)]
+pub struct ServiceError;
+
+impl std::fmt::Display for ServiceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("lookup failed")
+    }
+}
+
+pub fn is_service_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<ServiceError>().is_some()
+}
+
 /// Looks up lyrics for one track and writes the `.lrc` sidecar next to it. Tracks `misses`
 /// lists as recently not found are not looked up; new misses are added to it.
 pub fn fetch_lyrics(
@@ -249,7 +264,7 @@ pub fn fetch_lyrics(
     if misses.recent(&track) {
         return Ok(LyricsResult { status: Status::RecentlyNotFound, removed_untimed });
     }
-    let status = match find_record(&track, api)? {
+    let status = match find_record(&track, api).context(ServiceError)? {
         Some(lyrics) => {
             atomic_write(&sidecar, format!("{}\n", lyrics.trim()).as_bytes())?;
             misses.forget(&track);

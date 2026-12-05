@@ -40,8 +40,13 @@ pub struct Encoded {
     pub warning: Option<String>,
 }
 
+/// Default Opus bitrate in kbit/s (VBR target).
+pub const DEFAULT_BITRATE: u32 = 160;
+
 pub struct Encoder {
     pub opusenc: PathBuf,
+    /// Target bitrate in kbit/s.
+    pub bitrate: u32,
     /// Where short-path retries stage their copies; should be a short location.
     pub short_root: PathBuf,
     pub allow_duration_mismatch: bool,
@@ -55,7 +60,7 @@ struct Run {
 impl Encoder {
     fn run(&self, input: &Path, output: &Path) -> Result<Run> {
         let result = Command::new(&self.opusenc)
-            .args(["--quiet", "--bitrate", "160", "--vbr"])
+            .args(["--quiet", "--bitrate", &self.bitrate.to_string(), "--vbr"])
             .arg(input)
             .arg(output)
             .output()
@@ -95,7 +100,7 @@ impl Encoder {
         if !run.success {
             bail!("{}: {}", src.display(), run.stderr.trim());
         }
-        audio::clean_opus_tags(&output)?;
+        audio::clean_opus_tags(&output, &crate::cover::shrink_picture)?;
         let encoded_length = audio::duration(&output)?;
         let mut warning = None;
         if (encoded_length - original_length).abs() > MAX_DURATION_DRIFT {

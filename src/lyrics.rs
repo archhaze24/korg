@@ -5,9 +5,10 @@
 //! seconds of the file. The album is only a tie-breaker, so a single released on a
 //! compilation still finds its lyrics.
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use regex::Regex;
@@ -51,6 +52,79 @@ pub enum Status {
     Existing,
     Downloaded,
     NotFound,
+    /// Not looked up: LRCLIB had nothing for this track a short while ago.
+    RecentlyNotFound,
+}
+
+/// Tracks LRCLIB had no synced lyrics for, with the time of the last lookup, so the next
+/// runs do not ask again for every such track. An entry expires after `max_age`, and the
+/// track is looked up again then, in case lyrics were added meanwhile.
+///
+/// Keyed by the tags and the duration, not the path: moving an album keeps its entries,
+/// retagging a track drops them.
+pub struct MissCache {
+    entries: BTreeMap<String, u64>,
+    max_age: u64,
+    now: u64,
+}
+
+impl MissCache {
+    pub fn new(max_age: Duration, now: SystemTime) -> Self {
+        let now = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        Self { entries: BTreeMap::new(), max_age: max_age.as_secs(), now }
+    }
+
+    /// Loads the cache from `path`. A missing or unreadable file is an empty cache: losing it
+    /// only costs extra lookups.
+    pub fn load(path: &Path, max_age: Duration) -> Self {
+        let mut cache = Self::new(max_age, SystemTime::now());
+        if let Ok(entries) = std::fs::read(path)
+            .map_err(anyhow::Error::from)
+            .and_then(|data| serde_json::from_slice::<BTreeMap<String, u64>>(&data).map_err(anyhow::Error::from))
+        {
+            cache.entries = entries;
+        }
+        cache
+    }
+
+    /// Writes the entries that have not expired yet. With a zero `max_age` (look everything up
+    /// this time) nothing is dropped, so one such run does not wipe the cache.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let live: BTreeMap<&String, &u64> =
+            self.entries.iter().filter(|(_, at)| self.max_age == 0 || self.fresh(**at)).collect();
+        atomic_write(path, &serde_json::to_vec_pretty(&live)?)
+    }
+
+    fn key(track: &TrackInfo) -> String {
+        format!(
+            "{}\u{1f}{}\u{1f}{}\u{1f}{}",
+            normalize(&track.artist),
+            normalize(&track.title),
+            normalize(&track.album),
+            track.length.round() as i64
+        )
+    }
+
+    fn fresh(&self, at: u64) -> bool {
+        self.max_age > 0 && self.now.saturating_sub(at) < self.max_age
+    }
+
+    pub fn recent(&self, track: &TrackInfo) -> bool {
+        self.entries.get(&Self::key(track)).is_some_and(|at| self.fresh(*at))
+    }
+
+    pub fn record(&mut self, track: &TrackInfo) {
+        self.entries.insert(Self::key(track), self.now);
+    }
+
+    pub fn forget(&mut self, track: &TrackInfo) {
+        self.entries.remove(&Self::key(track));
+    }
+}
+
+/// Where the cache of LRCLIB misses lives.
+pub fn miss_cache_path() -> PathBuf {
+    crate::fsutil::state_file("lyrics-misses.json")
 }
 
 #[derive(Debug)]
@@ -116,11 +190,13 @@ fn find_record(track: &TrackInfo, api: &dyn LyricsApi) -> Result<Option<String>>
     Ok(best.map(|item| field(item, "syncedLyrics").to_string()))
 }
 
-/// Looks up lyrics for one track and writes the `.lrc` sidecar next to it.
+/// Looks up lyrics for one track and writes the `.lrc` sidecar next to it. Tracks `misses`
+/// lists as recently not found are not looked up; new misses are added to it.
 pub fn fetch_lyrics(
     path: &Path,
     load_info: &dyn Fn(&Path) -> Result<TrackInfo>,
     api: &dyn LyricsApi,
+    misses: &mut MissCache,
 ) -> Result<LyricsResult> {
     let sidecar = path.with_extension("lrc");
     let mut removed_untimed = false;
@@ -138,12 +214,19 @@ pub fn fetch_lyrics(
     if track.title.is_empty() || track.artist.is_empty() || track.album.is_empty() {
         bail!("Missing title/artist/album: {}", path.display());
     }
+    if misses.recent(&track) {
+        return Ok(LyricsResult { status: Status::RecentlyNotFound, removed_untimed });
+    }
     let status = match find_record(&track, api)? {
         Some(lyrics) => {
             atomic_write(&sidecar, format!("{}\n", lyrics.trim()).as_bytes())?;
+            misses.forget(&track);
             Status::Downloaded
         }
-        None => Status::NotFound,
+        None => {
+            misses.record(&track);
+            Status::NotFound
+        }
     };
     Ok(LyricsResult { status, removed_untimed })
 }
@@ -286,7 +369,50 @@ mod tests {
     }
 
     fn run(path: &Path, track: TrackInfo, api: &dyn LyricsApi) -> Result<LyricsResult> {
-        fetch_lyrics(path, &move |_| Ok(track.clone()), api)
+        fetch_lyrics(path, &move |_| Ok(track.clone()), api, &mut MissCache::new(Duration::ZERO, SystemTime::now()))
+    }
+
+    #[test]
+    fn recent_misses_are_not_looked_up_again_until_they_expire() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Song.flac");
+        let day = Duration::from_secs(86_400);
+        let start = SystemTime::now();
+        let load = |_: &Path| Ok(info("Album"));
+        let mut misses = MissCache::new(7 * day, start);
+        let empty = Fake::new(None, Some(json!([])));
+        assert_eq!(fetch_lyrics(&path, &load, &empty, &mut misses).unwrap().status, Status::NotFound);
+        let silent = Fake::new(None, None);
+        assert_eq!(fetch_lyrics(&path, &load, &silent, &mut misses).unwrap().status, Status::RecentlyNotFound);
+        assert!(silent.calls.lock().unwrap().is_empty());
+
+        // Saved and loaded again: still known.
+        let file = dir.path().join("state/misses.json");
+        misses.save(&file).unwrap();
+        assert!(MissCache::load(&file, 7 * day).recent(&info("Album")));
+        // Other tags: a different track.
+        assert!(!misses.recent(&info("Other album")));
+
+        // Eight days later the entry has expired: looked up again, and found this time.
+        let mut later = MissCache::load(&file, 7 * day);
+        later.now += 8 * 86_400;
+        let found = Fake::new(Some(record(json!({}))), None);
+        assert_eq!(fetch_lyrics(&path, &load, &found, &mut later).unwrap().status, Status::Downloaded);
+        assert!(!later.entries.contains_key(&MissCache::key(&info("Album"))));
+        later.save(&file).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap().trim(), "{}");
+    }
+
+    #[test]
+    fn zero_max_age_disables_the_cache() {
+        let mut misses = MissCache::new(Duration::ZERO, SystemTime::now());
+        misses.record(&info("Album"));
+        assert!(!misses.recent(&info("Album")));
+        // ...but keeps what it knows for the runs with a normal limit.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("misses.json");
+        misses.save(&file).unwrap();
+        assert!(MissCache::load(&file, Duration::from_secs(86_400)).recent(&info("Album")));
     }
 
     #[test]

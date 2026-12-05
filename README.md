@@ -49,35 +49,62 @@ korg run -s ~/Music/toencode -d ~/Music/encoded
 korg run --skip lyrics,gain                      # leave steps out
 korg run --dry-run                               # show what would happen
 korg covers | lyrics | encode | gain             # one step only
+korg check [--fix]                               # compare the Opus library with the source
 korg restore-names                               # undo renames after a crash
 ```
 
 Source and destination can also come from `KORG_SOURCE` and `KORG_DEST`. `-j` sets parallel encodes per album
-(default: CPU cores minus 2), `-v` prints every checked file.
+(default: CPU cores minus 2), `--bitrate` the Opus bitrate in kbit/s (default 160; albums already encoded are not
+redone; delete their destination folders and the next run redoes them), `-v` prints every checked file.
 
-Don't run two instances on the same folders, and don't edit the source in Picard meanwhile. Hidden files and folders
+A second korg started on the same folders stops with an error. Don't edit the source in Picard meanwhile. Hidden files and folders
 (names starting with a dot, such as macOS `._*` files or Syncthing's `.stversions`) are ignored.
 
 ## What the steps do
 
 **covers.** `cover.jpg`, `cover.jpeg`, `front.jpg` and `folder.jpg` (any case) become `cover.jpg`. A side over 2000 px
 or an EXIF rotation means resize and re-encode (quality 90, progressive); a heavy file is re-encoded only if that
-saves 10% or more. Everything else just loses its metadata. Several candidates in one folder: reported, skipped.
+saves 10% or more. Everything else just loses its metadata. With several candidates in one folder, `cover.*` wins
+and the others (such as a `folder.jpg` left by Windows Media Player) stay as they are; without a `cover.*` the
+folder is reported and skipped.
 
 **lyrics.** For each FLAC/MP3, LRCLIB is asked by title, artist, album and duration, then by title and artist only.
 A match needs the same title and artist (ignoring case and punctuation) and a duration within 2 s; the closest
 duration wins, the album only breaks ties. Only lyrics with timestamps are saved. An existing `.lrc` with
-timestamps is kept, one without is deleted and searched again. To search again, delete the `.lrc`.
+timestamps is kept, one without is deleted and searched again. To replace lyrics, delete the `.lrc`. A track LRCLIB
+had nothing for is looked up again after 7 days (`--lyrics-retry-days N`, `0` for every run), so repeated runs
+stay fast but still pick up lyrics added later.
 
 **encode.** Albums run one after another, tracks inside an album in parallel. Tags and artwork are kept; ReplayGain
-and encoder tags are dropped, and the FLAC is never modified. A duration that differs by more than 0.1 s is an
+and encoder tags are dropped, embedded JPEG artwork that is too big is shrunk in the Opus file by the rules for
+`cover.jpg`, and the FLAC is never modified. A duration that differs by more than 0.1 s is an
 error (`--allow-duration-mismatch` makes it a warning). The destination mirrors the source folder layout. An album
 is skipped if its folder already exists in the destination, nothing else is checked: delete the folder to redo it.
 The exception is an album that was not finished (Ctrl+C, a crash or a failed track): its folder holds a
 `.korg-incomplete` file, the next run encodes only its missing tracks, and `--dry-run` lists such albums. Covers,
 `.lrc` and `booklet.pdf` are copied for every album, skipped ones too; other files are not copied.
 
-**gain.** `rsgain easy -m MAX <source>`, then `rsgain easy -m MAX -p opus <dest>`. The second runs even if the first fails.
+**gain.** `rsgain easy -m MAX -S <source>`, then `rsgain easy -m MAX -S -p opus <dest>`. The second runs even if the
+first fails. `-S` skips folders whose tracks all have ReplayGain tags, so only new albums are scanned and the rest of
+the library is not touched. `--rescan-gain` scans everything again, for example after changing the preset.
+
+## Keeping one library
+
+Source and destination can be your whole FLAC and Opus libraries. A run after adding an album encodes only that
+album, scans ReplayGain only there, and leaves every other file untouched.
+
+Changes to tracks of albums that are already encoded are not picked up by `korg run` (covers and lyrics are,
+they are copied on every run). After retagging or replacing tracks, run `korg check --fix`, then `korg run`.
+
+`korg check` only reports, and changes nothing. It reads the tags of every track in both libraries and lists tracks
+missing in the destination, destination tracks without a source track ("extra"; a track renamed in Picard shows
+up as one missing and one extra), FLACs with new audio (the duration differs by more than 0.1 s from the Opus
+file; a new rip of the same length is not noticed, delete its Opus file) or new tags, and MP3s changed since they
+were copied. `korg check --fix` copies new tags into the Opus files without re-encoding (their ReplayGain stays
+valid), deletes the extra tracks, and marks albums with missing tracks or new audio as unfinished (the
+`.korg-incomplete` file from **encode**), so the next `korg run` encodes just those tracks. A renamed album folder
+is a new album to korg: it is encoded again, and `korg check` reports the old destination folder as having no
+source album. Delete such folders by hand; korg never does.
 
 ## Long paths
 

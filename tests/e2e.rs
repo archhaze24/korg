@@ -171,13 +171,17 @@ impl Fixture {
     }
 
     /// Relative path -> file content, for every file below `root`.
-    /// Hidden files included, so leftover temporary files show up too.
-    fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    /// Relative path -> (content, modification time). Hidden files included, so leftover
+    /// temporary files show up too.
+    fn snapshot(root: &Path) -> BTreeMap<PathBuf, (Vec<u8>, std::time::SystemTime)> {
         walkdir::WalkDir::new(root)
             .into_iter()
             .map(Result::unwrap)
             .filter(|e| e.file_type().is_file())
-            .map(|e| (e.path().strip_prefix(root).unwrap().to_path_buf(), fs::read(e.path()).unwrap()))
+            .map(|e| {
+                let state = (fs::read(e.path()).unwrap(), e.metadata().unwrap().modified().unwrap());
+                (e.path().strip_prefix(root).unwrap().to_path_buf(), state)
+            })
             .collect()
     }
 }
@@ -272,9 +276,13 @@ fn full_run_writes_gain_and_second_run_changes_nothing() {
     // writes standard ReplayGain tags there; either kind proves the folder was scanned.
     let (mixed, _) = opus_comments(&fx.dest.join("Test Artist/2001 - Test Album/01. First.opus"));
     assert!(mixed.iter().any(|(k, _)| korg::audio::is_gain_tag(k)), "{mixed:?}");
-    let source_tags = flac_comments(&album.join("01. First.flac"));
-    assert!(has_key(&source_tags, "replaygain_album_gain"), "{source_tags:?}");
+    // A folder where every track already has a (here stale) track gain is skipped; the mixed
+    // folder above was scanned in full because its MP3 had no tags.
+    let cd1 = fx.source.join("Test Artist/2002 - Multi/CD1/01. One.flac");
+    assert!(!has_key(&flac_comments(&cd1), "replaygain_album_gain"));
+    assert!(has_key(&flac_comments(&album.join("01. First.flac")), "replaygain_album_gain"));
 
+    // ...and a second run leaves every file alone, not even rewriting it with the same bytes.
     let before = (Fixture::snapshot(&fx.source), Fixture::snapshot(&fx.dest));
     let second = fx.korg_ok(&["run"]);
     let after = (Fixture::snapshot(&fx.source), Fixture::snapshot(&fx.dest));
@@ -287,6 +295,12 @@ fn full_run_writes_gain_and_second_run_changes_nothing() {
         );
     }
     assert!(second.contains("3 albums skipped"), "{second}");
+
+    // `--rescan-gain` recomputes albums that already have tags.
+    fx.korg_ok(&["gain", "--rescan-gain"]);
+    let source_tags = flac_comments(&cd1);
+    assert!(has_key(&source_tags, "replaygain_album_gain"), "{source_tags:?}");
+    assert!(!source_tags.iter().any(|(_, v)| v == "-9.99 dB"), "{source_tags:?}");
 }
 
 #[test]
@@ -300,6 +314,86 @@ fn dry_run_changes_nothing() {
     assert_eq!(before, Fixture::snapshot(&fx.source));
     assert!(!fx.dest.exists());
     assert!(text.contains("would encode"), "{text}");
+}
+
+/// `korg check` finds nothing after a full run, then follows a retag and a renamed track.
+#[test]
+fn check_follows_retagged_and_renamed_tracks() {
+    if !tools_available() {
+        return;
+    }
+    let fx = Fixture::new();
+    fx.korg_ok(&["run", "--skip", "lyrics"]);
+    let clean = fx.korg_ok(&["check"]);
+    assert!(clean.contains("3 albums compared, 0 differ"), "{clean}");
+
+    // Retag in the source: the Opus file gets the new title and keeps its gain tags.
+    let multi = fx.source.join("Test Artist/2002 - Multi/CD1/01. One.flac");
+    run_ok(Command::new("metaflac").arg("--remove-tag=TITLE").arg("--set-tag=TITLE=One (remastered)").arg(&multi));
+    let report = fx.korg_ok(&["check"]);
+    assert!(report.contains("CD1: 1 retagged"), "{report}");
+    fx.korg_ok(&["check", "--fix"]);
+    let (tags, pictures) = opus_comments(&fx.dest.join("Test Artist/2002 - Multi/CD1/01. One.opus"));
+    assert!(tags.contains(&("TITLE".into(), "One (remastered)".into())), "{tags:?}");
+    assert!(has_key(&tags, "R128_TRACK_GAIN"), "{tags:?}");
+    assert_eq!(pictures, 1);
+
+    // A track renamed in the source: the old Opus file goes, the new one is encoded next run.
+    let album = fx.source.join("Test Artist/2001 - Test Album");
+    fs::rename(album.join("01. First.flac"), album.join("01. First (edit).flac")).unwrap();
+    fs::rename(album.join("01. First.lrc"), album.join("01. First (edit).lrc")).unwrap();
+    // A destination album whose source is gone is reported, never deleted.
+    let orphan = fx.dest.join("Gone/Album/01.opus");
+    fs::create_dir_all(orphan.parent().unwrap()).unwrap();
+    fs::write(&orphan, "x").unwrap();
+    let report = fx.korg_ok(&["check", "--fix"]);
+    assert!(report.contains("1 missing") && report.contains("1 without a source track"), "{report}");
+    assert!(report.contains("Gone/Album: no source album"), "{report}");
+    let dest_album = fx.dest.join("Test Artist/2001 - Test Album");
+    assert!(!dest_album.join("01. First.opus").exists() && !dest_album.join("01. First.lrc").exists());
+    assert!(dest_album.join(korg::pipeline::INCOMPLETE_MARKER).is_file());
+    fx.korg_ok(&["run", "--skip", "lyrics"]);
+    assert!(dest_album.join("01. First (edit).opus").is_file());
+    assert!(orphan.is_file());
+    let after = fx.korg_ok(&["check"]);
+    assert!(after.contains("3 albums compared, 0 differ"), "{after}");
+}
+
+/// Oversized embedded artwork is resized in the Opus file; the FLAC keeps its own.
+#[test]
+fn oversized_embedded_artwork_is_shrunk() {
+    if !tools_available() {
+        return;
+    }
+    let fx = Fixture::new();
+    let scratch = fx.root.path().join("scratch-art");
+    fs::create_dir_all(&scratch).unwrap();
+    let big = scratch.join("big.jpg");
+    fs::write(&big, jpeg(2400, 1800)).unwrap();
+    let wav_path = scratch.join("in.wav");
+    wav(&wav_path, 2.0, 600.0);
+    let track = fx.source.join("Art/Album/01. Art.flac");
+    fs::create_dir_all(track.parent().unwrap()).unwrap();
+    run_ok(
+        Command::new("flac")
+            .args(["-s", "-f", "--tag=TITLE=Art", "--tag=ARTIST=A", "--tag=ALBUM=B"])
+            .arg(format!("--picture={}", big.display()))
+            .arg("-o")
+            .arg(&track)
+            .arg(&wav_path),
+    );
+    fs::write(track.with_extension("lrc"), LRC).unwrap();
+    fx.korg_ok(&["encode"]);
+
+    let mut file = fs::File::open(fx.dest.join("Art/Album/01. Art.opus")).unwrap();
+    let opus = OpusFile::read_from(&mut file, ParseOptions::new()).unwrap();
+    let pictures = opus.vorbis_comments().pictures();
+    assert_eq!(pictures.len(), 1);
+    let size = image::load_from_memory(pictures[0].0.data()).unwrap();
+    assert_eq!((size.width(), size.height()), (2000, 1500));
+    let mut file = fs::File::open(&track).unwrap();
+    let flac = FlacFile::read_from(&mut file, ParseOptions::new()).unwrap();
+    assert_eq!(flac.pictures()[0].1.width, 2400);
 }
 
 /// A track that fails leaves its album unfinished; the next run encodes only what is missing

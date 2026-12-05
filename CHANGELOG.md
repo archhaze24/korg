@@ -7,9 +7,23 @@ tag as the GitHub release notes.
 
 ## [Unreleased]
 
+### Added
+
+- `korg check` compares encoded albums with the source: missing tracks, new tags, new audio, changed MP3s, tracks without a source and destination folders without a source album. `korg check --fix` copies tags without re-encoding, deletes tracks without a source, and marks albums so the next run encodes only their missing or changed tracks.
+- `--bitrate KBPS` sets the Opus bitrate (default 160).
+- Artwork embedded in a FLAC is shrunk in the Opus file by the rules for `cover.jpg` (a side over 2000 px, or over 1.5 MiB when that saves 10%). JPEG only; other formats are copied as they are.
+- A second korg started on the same source or destination stops with an error instead of racing the first one.
+
+### Changed
+
+- The gain step scans only folders where some track has no ReplayGain tags yet (`rsgain -S`), so a run after adding one album no longer rewrites the tags of the whole library. `--rescan-gain` scans everything again.
+- A track LRCLIB had no synced lyrics for is looked up again only after 7 days, so repeated runs no longer query LRCLIB for every such track. Change the wait with `--lyrics-retry-days N` (`0` looks every track up).
+- A folder with several cover candidates uses `cover.*` and leaves the others alone instead of failing, so a `folder.jpg` from Windows Media Player no longer blocks the album.
+- Resuming an unfinished album also deletes the temporary files a killed run left in it.
+
 ### Fixed
 
-- An album that was not finished (Ctrl+C, a crash or a failed track) is no longer skipped by the next run because its destination folder exists. Its folder holds a `.korg-incomplete` file until every track is there, and the next run encodes only the missing tracks. Albums left unfinished by earlier versions have no such file: delete their destination folders by hand.
+- An album that was not finished (Ctrl+C, a crash or a failed track) is no longer skipped by the next run because its destination folder exists. Its folder holds a `.korg-incomplete` file until every track is there, and the next run encodes only the missing tracks. Albums left unfinished by earlier versions have no such file: `korg check --fix` finds and marks them.
 - Tracks stopped by Ctrl+C are no longer reported as encode errors.
 - Ctrl+C while rsgain scans the source no longer goes on to scan the destination, and is not reported as an error.
 - Hidden files and folders are ignored. Before, macOS `._*.flac` files and old versions in Syncthing's `.stversions` were treated as tracks.

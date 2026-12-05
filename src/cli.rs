@@ -9,6 +9,7 @@ use std::time::Duration;
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+use crate::encode::DEFAULT_BITRATE;
 use crate::gain;
 use crate::lyrics::Lrclib;
 use crate::pipeline::{Options, Outcome, Pipeline, Steps};
@@ -38,6 +39,8 @@ pub enum Command {
     Encode(CommonArgs),
     /// Step 4 only: ReplayGain for both libraries with rsgain
     Gain(CommonArgs),
+    /// Compare encoded albums with the source: missing, retagged, re-ripped and extra tracks
+    Check(CheckArgs),
     /// Undo path shortening left behind by an interrupted ReplayGain run
     RestoreNames,
     /// Check that opusenc and rsgain are installed and configured
@@ -69,9 +72,21 @@ pub struct CommonArgs {
     #[arg(short, long, value_name = "N")]
     pub jobs: Option<usize>,
 
+    /// Opus bitrate in kbit/s (VBR). Albums already in the destination are not re-encoded
+    #[arg(long, default_value_t = DEFAULT_BITRATE, value_name = "KBPS", value_parser = clap::value_parser!(u32).range(6..=256))]
+    pub bitrate: u32,
+
     /// Keep an Opus file whose duration differs from the FLAC by more than 0.1 s (warn instead of fail)
     #[arg(long)]
     pub allow_duration_mismatch: bool,
+
+    /// Recompute ReplayGain for every album, not only for albums without gain tags
+    #[arg(long)]
+    pub rescan_gain: bool,
+
+    /// Look up a track LRCLIB had no synced lyrics for again after this many days (0: every run)
+    #[arg(long, default_value_t = 7, value_name = "DAYS")]
+    pub lyrics_retry_days: u64,
 
     /// Give up on an LRCLIB request after this many seconds
     #[arg(long, default_value_t = 8, value_name = "SECS")]
@@ -95,6 +110,17 @@ pub struct RunArgs {
     pub skip: Vec<Step>,
 }
 
+#[derive(Args, Clone)]
+pub struct CheckArgs {
+    #[command(flatten)]
+    pub common: CommonArgs,
+
+    /// Update the destination: copy new tags, delete tracks without a source, and mark albums
+    /// with missing or re-ripped tracks so the next run encodes just those
+    #[arg(long)]
+    pub fix: bool,
+}
+
 #[derive(ValueEnum, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Step {
     Covers,
@@ -107,13 +133,17 @@ fn default_jobs() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(2).max(1))
 }
 
-fn options(common: CommonArgs, steps: Steps) -> Options {
+fn options(common: CommonArgs, steps: Steps, fix: bool) -> Options {
     Options {
+        fix,
         source: common.source,
         dest: common.dest,
         steps,
         jobs: common.jobs.unwrap_or_else(default_jobs),
         allow_duration_mismatch: common.allow_duration_mismatch,
+        rescan_gain: common.rescan_gain,
+        lyrics_retry_days: common.lyrics_retry_days,
+        bitrate: common.bitrate,
         dry_run: common.dry_run,
         opusenc: common.tools.opusenc,
         rsgain: common.tools.rsgain,
@@ -146,6 +176,7 @@ fn steps_for(command: &Command) -> Option<Steps> {
             s.assets = true;
         }),
         Command::Gain(_) => only(|s| s.gain = true),
+        Command::Check(_) => only(|s| s.check = true),
         Command::RestoreNames | Command::Doctor(_) => None,
     }
 }
@@ -170,9 +201,10 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
         }),
         command => {
             let steps = steps_for(&command).expect("pipeline command");
-            let common = match command {
-                Command::Run(args) => args.common,
-                Command::Covers(c) | Command::Lyrics(c) | Command::Encode(c) | Command::Gain(c) => c,
+            let (common, fix) = match command {
+                Command::Run(args) => (args.common, false),
+                Command::Check(args) => (args.common, args.fix),
+                Command::Covers(c) | Command::Lyrics(c) | Command::Encode(c) | Command::Gain(c) => (c, false),
                 Command::RestoreNames | Command::Doctor(_) => unreachable!(),
             };
             let cancel = Arc::new(AtomicBool::new(false));
@@ -181,7 +213,7 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
             ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst))?;
             let api = Lrclib::new(Duration::from_secs(common.lyrics_timeout.max(1)));
             let pipeline = Pipeline::new(&ui, &cancel, &api, gain::journal_path());
-            let outcome = pipeline.run(&options(common, steps))?;
+            let outcome = pipeline.run(&options(common, steps, fix))?;
             Ok(match outcome {
                 Outcome::Clean => ExitCode::SUCCESS,
                 Outcome::Errors => ExitCode::FAILURE,

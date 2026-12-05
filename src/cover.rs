@@ -40,6 +40,22 @@ pub fn candidates(folder: &Path) -> Result<Vec<PathBuf>> {
     Ok(found)
 }
 
+/// The candidate to use: the only one, or else the only one named `cover.*`, which wins over
+/// a `front.jpg` or a `folder.jpg` that Windows Media Player and other tools leave behind.
+/// `None` when the choice is ambiguous; the others are left alone either way.
+pub fn pick(found: &[PathBuf]) -> Option<&PathBuf> {
+    if let [only] = found {
+        return Some(only);
+    }
+    let mut covers = found
+        .iter()
+        .filter(|path| path.file_stem().is_some_and(|stem| stem.to_string_lossy().eq_ignore_ascii_case("cover")));
+    match (covers.next(), covers.next()) {
+        (Some(cover), None) => Some(cover),
+        _ => None,
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct CoverOutcome {
     pub target: PathBuf,
@@ -99,6 +115,27 @@ pub fn process_cover(path: &Path, dry_run: bool) -> Result<CoverOutcome> {
         }
     }
     Ok(CoverOutcome { target, before: raw.len(), after: cleaned.len(), changed })
+}
+
+/// Shrinks artwork embedded in a track by the rules for `cover.jpg`: a JPEG with a side over
+/// 2000 px is resized, one over 1.5 MiB is re-encoded when that saves 10% or more. Returns
+/// `None` when the picture should stay as it is, including any format other than JPEG.
+pub fn shrink_picture(data: &[u8]) -> Result<Option<Vec<u8>>> {
+    let reader = ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()?;
+    if reader.format() != Some(ImageFormat::Jpeg) {
+        return Ok(None);
+    }
+    let mut decoder = reader.into_decoder()?;
+    let (width, height) = decoder.dimensions();
+    let oversized = width.max(height) > MAX_SIDE;
+    if !oversized && data.len() <= MAX_BYTES {
+        return Ok(None);
+    }
+    let orientation = decoder.orientation()?;
+    let mut img = image::DynamicImage::from_decoder(decoder)?;
+    img.apply_orientation(orientation);
+    let recompressed = recompress(img.to_rgb8())?;
+    Ok((oversized || recompressed.len() * 10 <= data.len() * 9).then_some(recompressed))
 }
 
 /// True when the directory listing contains exactly this file name (case-sensitive check).
@@ -340,6 +377,29 @@ mod tests {
         let path = dir.path().join("cover.jpg");
         fs::write(&path, b"\x89PNG\r\n\x1a\n not really a png").unwrap();
         assert!(process_cover(&path, false).is_err());
+    }
+
+    #[test]
+    fn embedded_pictures_shrink_only_when_too_big() {
+        let big = shrink_picture(&jpeg(3000, 1200)).unwrap().expect("resized");
+        assert_eq!(image::load_from_memory(&big).unwrap().width(), 2000);
+        assert!(shrink_picture(&jpeg(500, 500)).unwrap().is_none());
+        let heavy = noisy_jpeg(1200, 98);
+        let smaller = shrink_picture(&heavy).unwrap().expect("re-encoded");
+        assert!(smaller.len() < heavy.len());
+        assert!(shrink_picture(b"\x89PNG\r\n\x1a\n not a jpeg").unwrap().is_none());
+    }
+
+    #[test]
+    fn cover_wins_over_front_and_folder() {
+        let paths = |names: &[&str]| names.iter().map(|n| PathBuf::from("a").join(n)).collect::<Vec<_>>();
+        let found = paths(&["Cover.JPG", "Folder.jpg", "front.jpg"]);
+        assert_eq!(pick(&found), Some(&found[0]));
+        let found = paths(&["front.jpg"]);
+        assert_eq!(pick(&found), Some(&found[0]));
+        assert_eq!(pick(&paths(&["cover.jpeg", "cover.jpg"])), None);
+        assert_eq!(pick(&paths(&["folder.jpg", "front.jpg"])), None);
+        assert_eq!(pick(&[]), None);
     }
 
     #[test]

@@ -18,8 +18,7 @@ const AUDIO_EXTENSIONS: [&str; 3] = ["flac", "mp3", "opus"];
 
 /// Location of the rename journal: one fixed file per user, so `restore-names` needs no arguments.
 pub fn journal_path() -> PathBuf {
-    let base = dirs::state_dir().or_else(dirs::data_local_dir).unwrap_or_else(std::env::temp_dir);
-    base.join("korg").join("renames.json")
+    crate::fsutil::state_file("renames.json")
 }
 
 type Operations = Vec<[String; 2]>;
@@ -103,10 +102,16 @@ pub fn restore_names(journal: &Path) -> Result<()> {
 }
 
 /// Arguments for the two ReplayGain scans: the source library, then the Opus library.
-pub fn rsgain_commands(source: &Path, dest: &Path) -> [Vec<String>; 2] {
+///
+/// Unless `rescan` is set, `-S` skips folders whose tracks all have gain tags already, so only
+/// new or unfinished albums are scanned. rsgain still rescans a whole folder when any one of
+/// its tracks lacks tags, so album gain stays correct.
+pub fn rsgain_commands(source: &Path, dest: &Path, rescan: bool) -> [Vec<String>; 2] {
+    let skip: &[&str] = if rescan { &[] } else { &["-S"] };
     let base = |extra: &[&str], root: &Path| -> Vec<String> {
         ["easy", "-m", "MAX"]
             .into_iter()
+            .chain(skip.iter().copied())
             .chain(extra.iter().copied())
             .map(String::from)
             .chain([root.display().to_string()])
@@ -201,7 +206,10 @@ mod tests {
 
     #[test]
     fn rsgain_arguments_match_the_two_scans() {
-        let [first, second] = rsgain_commands(Path::new("/s"), Path::new("/d"));
+        let [first, second] = rsgain_commands(Path::new("/s"), Path::new("/d"), false);
+        assert_eq!(first, ["easy", "-m", "MAX", "-S", "/s"]);
+        assert_eq!(second, ["easy", "-m", "MAX", "-S", "-p", "opus", "/d"]);
+        let [first, second] = rsgain_commands(Path::new("/s"), Path::new("/d"), true);
         assert_eq!(first, ["easy", "-m", "MAX", "/s"]);
         assert_eq!(second, ["easy", "-m", "MAX", "-p", "opus", "/d"]);
     }

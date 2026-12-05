@@ -7,7 +7,9 @@ use anyhow::{Context, Result, anyhow};
 use lofty::config::{ParseOptions, WriteOptions};
 use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::flac::FlacFile;
-use lofty::ogg::{OpusFile, tag::VorbisComments};
+use lofty::mpeg::MpegFile;
+use lofty::ogg::{OggPictureStorage, OpusFile, tag::VorbisComments};
+use lofty::picture::{MimeType, Picture, PictureInformation};
 use lofty::tag::Accessor;
 
 /// Basic facts about a track used for the LRCLIB lookup.
@@ -81,12 +83,115 @@ pub fn strip_flac_gain_tags(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Deletes encoder and gain tags from a freshly encoded Opus file.
-pub fn clean_opus_tags(path: &Path) -> Result<()> {
+/// Comments as they should match between a FLAC and its Opus file: no gain or encoder tags,
+/// keys in upper case, sorted.
+fn comparable(tag: Option<&VorbisComments>) -> Vec<(String, String)> {
+    let mut items: Vec<(String, String)> = tag
+        .into_iter()
+        .flat_map(|tag| tag.items())
+        .filter(|(key, _)| !is_encoder_tag(key))
+        .map(|(key, value)| (key.to_ascii_uppercase(), value.to_string()))
+        .collect();
+    items.sort();
+    items
+}
+
+/// The parts of an encoded track that must follow its FLAC.
+#[derive(Debug, PartialEq)]
+pub struct Fingerprint {
+    pub comments: Vec<(String, String)>,
+    pub duration: f64,
+}
+
+pub fn flac_fingerprint(path: &Path) -> Result<Fingerprint> {
+    let mut file = File::open(path)?;
+    let flac =
+        FlacFile::read_from(&mut file, ParseOptions::new()).with_context(|| format!("read {}", path.display()))?;
+    Ok(Fingerprint {
+        comments: comparable(flac.vorbis_comments()),
+        duration: flac.properties().duration().as_secs_f64(),
+    })
+}
+
+pub fn opus_fingerprint(path: &Path) -> Result<Fingerprint> {
+    let mut file = File::open(path)?;
+    let opus =
+        OpusFile::read_from(&mut file, ParseOptions::new()).with_context(|| format!("read {}", path.display()))?;
+    Ok(Fingerprint {
+        comments: comparable(Some(opus.vorbis_comments())),
+        duration: opus.properties().duration().as_secs_f64(),
+    })
+}
+
+/// Gives the Opus file at `opus` the comments of `flac`, keeping its own gain tags and
+/// pictures. Rewrites `opus` in place.
+pub fn sync_opus_tags(flac: &Path, opus: &Path) -> Result<()> {
+    let mut file = File::open(flac)?;
+    let source = FlacFile::read_from(&mut file, ParseOptions::new())?;
+    let mut file = File::open(opus)?;
+    let mut target = OpusFile::read_from(&mut file, ParseOptions::new())?;
+    drop(file);
+    let tag = target.vorbis_comments_mut();
+    let gain: Vec<(String, String)> = tag.take_items().filter(|(key, _)| is_gain_tag(key)).collect();
+    if let Some(comments) = source.vorbis_comments() {
+        for (key, value) in comments.items().filter(|(key, _)| !is_gain_tag(key)) {
+            tag.push(key.to_string(), value.to_string());
+        }
+    }
+    for (key, value) in gain {
+        tag.push(key, value);
+    }
+    target.save_to_path(opus, WriteOptions::default())?;
+    Ok(())
+}
+
+/// Deletes ReplayGain TXXX frames from an MP3 file in place, so the next scan recomputes them.
+pub fn strip_mp3_gain_tags(path: &Path) -> Result<()> {
+    let mut file = File::open(path)?;
+    let mut mp3 = MpegFile::read_from(&mut file, ParseOptions::new())?;
+    drop(file);
+    if let Some(tag) = mp3.id3v2_mut() {
+        for description in
+            ["REPLAYGAIN_TRACK_GAIN", "REPLAYGAIN_TRACK_PEAK", "REPLAYGAIN_ALBUM_GAIN", "REPLAYGAIN_ALBUM_PEAK"]
+        {
+            tag.remove_user_text(description);
+        }
+        mp3.save_to_path(path, WriteOptions::default())?;
+    }
+    Ok(())
+}
+
+/// Turns picture data into smaller JPEG data, or `None` to keep the picture.
+pub type Shrink = dyn Fn(&[u8]) -> Result<Option<Vec<u8>>>;
+
+/// Replaces each embedded picture `shrink` returns new (JPEG) data for. A picture `shrink`
+/// fails on stays as it is. Returns true when anything changed.
+fn shrink_pictures(tag: &mut VorbisComments, shrink: &Shrink) -> Result<bool> {
+    let mut changed = false;
+    for index in 0..tag.pictures().len() {
+        let (old, _) = &tag.pictures()[index];
+        let Ok(Some(data)) = shrink(old.data()) else { continue };
+        let mut builder = Picture::unchecked(data).pic_type(old.pic_type()).mime_type(MimeType::Jpeg);
+        if let Some(description) = old.description() {
+            builder = builder.description(description.to_string());
+        }
+        let picture = builder.build();
+        let info = PictureInformation::from_picture(&picture)?;
+        tag.set_picture(index, picture, info);
+        changed = true;
+    }
+    Ok(changed)
+}
+
+/// Deletes encoder and gain tags from a freshly encoded Opus file and lets `shrink` replace
+/// oversized embedded pictures.
+pub fn clean_opus_tags(path: &Path, shrink: &Shrink) -> Result<()> {
     let mut file = File::open(path)?;
     let mut opus = OpusFile::read_from(&mut file, ParseOptions::new())?;
     drop(file);
-    if remove_comments(opus.vorbis_comments_mut(), is_encoder_tag) {
+    let removed = remove_comments(opus.vorbis_comments_mut(), is_encoder_tag);
+    let shrunk = shrink_pictures(opus.vorbis_comments_mut(), shrink)?;
+    if removed || shrunk {
         opus.save_to_path(path, WriteOptions::default())?;
     }
     Ok(())
@@ -103,6 +208,37 @@ mod tests {
         assert!(is_gain_tag("R128_TRACK_GAIN"));
         assert!(!is_gain_tag("ARTIST"));
         assert!(!is_gain_tag("MY_REPLAYGAIN_NOTE"));
+    }
+
+    #[test]
+    fn only_pictures_with_new_data_are_replaced() {
+        let mut tag = VorbisComments::new();
+        for (data, description) in [(b"big".to_vec(), "front"), (b"small".to_vec(), "back")] {
+            let picture = Picture::unchecked(data)
+                .pic_type(lofty::picture::PictureType::CoverFront)
+                .mime_type(MimeType::Jpeg)
+                .description(description)
+                .build();
+            let info = PictureInformation { width: 1, height: 1, color_depth: 24, num_colors: 0 };
+            tag.insert_picture(picture, Some(info)).unwrap();
+        }
+        let shrink = |data: &[u8]| -> Result<Option<Vec<u8>>> { Ok((data == b"big").then(tiny_jpeg)) };
+        assert!(shrink_pictures(&mut tag, &shrink).unwrap());
+        let pictures = tag.pictures();
+        assert_eq!(pictures[0].0.data(), tiny_jpeg());
+        assert_eq!(pictures[0].0.description(), Some("front"));
+        assert_eq!(pictures[0].1.width, 8);
+        assert_eq!(pictures[1].0.data(), b"small");
+        // A failing shrink keeps the picture.
+        let failing = |_: &[u8]| -> Result<Option<Vec<u8>>> { Err(anyhow!("broken")) };
+        assert!(!shrink_pictures(&mut tag, &failing).unwrap());
+    }
+
+    fn tiny_jpeg() -> Vec<u8> {
+        let mut out = Vec::new();
+        let img = image::RgbImage::from_pixel(8, 4, image::Rgb([1, 2, 3]));
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80).encode_image(&img).unwrap();
+        out
     }
 
     #[test]

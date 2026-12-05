@@ -18,11 +18,12 @@ use rayon::prelude::*;
 use walkdir::WalkDir;
 
 use crate::audio;
+use crate::check;
 use crate::cover;
 use crate::encode::Encoder;
-use crate::fsutil::{atomic_write, overlaps, resolve_path};
+use crate::fsutil::{atomic_write, lock_libraries, overlaps, resolve_path};
 use crate::gain;
-use crate::lyrics::{self, LyricsApi, Status};
+use crate::lyrics::{self, LyricsApi, MissCache, Status};
 use crate::tools;
 use crate::ui::Ui;
 
@@ -37,23 +38,25 @@ pub struct Steps {
     /// Copy covers, sidecars and booklets into the destination.
     pub assets: bool,
     pub gain: bool,
+    /// Compare encoded albums with the source (`korg check`); not part of `run`.
+    pub check: bool,
 }
 
 impl Steps {
     pub fn all() -> Self {
-        Self { covers: true, lyrics: true, encode: true, assets: true, gain: true }
+        Self { covers: true, lyrics: true, encode: true, assets: true, gain: true, check: false }
     }
 
     pub fn none() -> Self {
-        Self { covers: false, lyrics: false, encode: false, assets: false, gain: false }
+        Self { covers: false, lyrics: false, encode: false, assets: false, gain: false, check: false }
     }
 
     fn uses_dest(&self) -> bool {
-        self.encode || self.assets || self.gain
+        self.encode || self.assets || self.gain || self.check
     }
 
     fn count(&self) -> usize {
-        [self.covers, self.lyrics, self.encode, self.assets, self.gain].into_iter().filter(|&s| s).count()
+        [self.covers, self.lyrics, self.check, self.encode, self.assets, self.gain].into_iter().filter(|&s| s).count()
     }
 }
 
@@ -64,6 +67,14 @@ pub struct Options {
     pub steps: Steps,
     pub jobs: usize,
     pub allow_duration_mismatch: bool,
+    /// Recompute ReplayGain for albums that already have it.
+    pub rescan_gain: bool,
+    /// Days before a track LRCLIB had no lyrics for is looked up again (0: every run).
+    pub lyrics_retry_days: u64,
+    /// Opus target bitrate in kbit/s.
+    pub bitrate: u32,
+    /// Let the check step update the destination, not only report.
+    pub fix: bool,
     pub dry_run: bool,
     pub opusenc: Option<PathBuf>,
     pub rsgain: Option<PathBuf>,
@@ -88,12 +99,14 @@ pub struct Pipeline<'a> {
     pub cancel: &'a AtomicBool,
     pub api: &'a dyn LyricsApi,
     pub journal: PathBuf,
+    /// Cache of tracks LRCLIB recently had no lyrics for.
+    pub misses: PathBuf,
     errors: Mutex<Vec<String>>,
 }
 
 impl<'a> Pipeline<'a> {
     pub fn new(ui: &'a Ui, cancel: &'a AtomicBool, api: &'a dyn LyricsApi, journal: PathBuf) -> Self {
-        Self { ui, cancel, api, journal, errors: Mutex::new(Vec::new()) }
+        Self { ui, cancel, api, journal, misses: lyrics::miss_cache_path(), errors: Mutex::new(Vec::new()) }
     }
 
     fn cancelled(&self) -> bool {
@@ -108,9 +121,6 @@ impl<'a> Pipeline<'a> {
 
     pub fn run(&self, opts: &Options) -> Result<Outcome> {
         let steps = opts.steps;
-        if self.journal.exists() {
-            bail!("Pending filename restoration ({}): run `korg restore-names` first", self.journal.display());
-        }
         let source = resolve_path(&opts.source)?;
         let dest = resolve_path(&opts.dest)?;
         if !source.is_dir() {
@@ -119,6 +129,16 @@ impl<'a> Pipeline<'a> {
         if steps.uses_dest() && overlaps(&source, &dest) {
             bail!("Source and destination must not overlap: {} / {}", source.display(), dest.display());
         }
+        // Held until the run ends. A dry run changes nothing and may run next to a real one.
+        let _lock = if opts.dry_run {
+            None
+        } else {
+            let folders: &[&Path] = if steps.uses_dest() { &[&source, &dest] } else { &[&source] };
+            Some(lock_libraries(&self.journal.with_file_name("locks"), folders)?)
+        };
+        if self.journal.exists() {
+            bail!("Pending filename restoration ({}): run `korg restore-names` first", self.journal.display());
+        }
         if opts.jobs < 1 {
             bail!("--jobs must be positive");
         }
@@ -126,6 +146,7 @@ impl<'a> Pipeline<'a> {
             let path = tools::locate("opusenc", opts.opusenc.as_deref())?;
             Some(Encoder {
                 opusenc: path,
+                bitrate: opts.bitrate,
                 short_root: std::env::temp_dir(),
                 allow_duration_mismatch: opts.allow_duration_mismatch,
             })
@@ -162,10 +183,14 @@ impl<'a> Pipeline<'a> {
         }
         if steps.lyrics && !self.cancelled() {
             next("Synced lyrics (LRCLIB)");
-            self.lyrics(&source, &tracks, opts.dry_run);
+            self.lyrics(&source, &tracks, opts);
+        }
+        if steps.check && !self.cancelled() {
+            next("Compare the destination with the source");
+            self.check(&source, &dest, &tracks, opts);
         }
         if steps.encode && !self.cancelled() {
-            next("Audio: FLAC -> Opus 160k VBR, MP3 -> copy");
+            next(&format!("Audio: FLAC -> Opus {}k VBR, MP3 -> copy", opts.bitrate));
             affected = self.encode(&source, &dest, &tracks, opts, encoder.as_ref(), &mut counts);
         }
         if steps.assets && !self.cancelled() {
@@ -174,7 +199,7 @@ impl<'a> Pipeline<'a> {
         }
         if steps.gain && !self.cancelled() {
             next("ReplayGain");
-            self.gain(&source, &dest, &affected, rsgain.as_deref(), opts.dry_run);
+            self.gain(&source, &dest, &affected, rsgain.as_deref(), opts);
         }
         // Runs on success, failure and Ctrl+C: never leave albums under their short names.
         if self.journal.exists()
@@ -236,13 +261,15 @@ impl<'a> Pipeline<'a> {
                     continue;
                 }
             };
-            if found.len() > 1 {
+            if found.is_empty() {
+                continue;
+            }
+            let Some(path) = cover::pick(&found) else {
                 let names: Vec<String> =
                     found.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).collect();
                 self.fail("Cover", folder, format!("several cover candidates, keep one: {}", names.join(", ")));
                 continue;
-            }
-            let Some(path) = found.first() else { continue };
+            };
             bar.set_message(rel(source, folder));
             match cover::process_cover(path, dry_run) {
                 Ok(outcome) if outcome.changed => {
@@ -266,9 +293,12 @@ impl<'a> Pipeline<'a> {
         self.ui.info(format!("covers: {updated} updated, {unchanged} already clean"));
     }
 
-    fn lyrics(&self, source: &Path, tracks: &[PathBuf], dry_run: bool) {
+    fn lyrics(&self, source: &Path, tracks: &[PathBuf], opts: &Options) {
+        let dry_run = opts.dry_run;
+        let max_age = Duration::from_secs(opts.lyrics_retry_days.saturating_mul(86_400));
+        let mut misses = MissCache::load(&self.misses, max_age);
         let bar = self.ui.bar(tracks.len() as u64, "lyrics");
-        let (mut existing, mut downloaded, mut missing) = (0, 0, 0);
+        let (mut existing, mut downloaded, mut missing, mut recent) = (0, 0, 0, 0);
         for track in tracks {
             if self.cancelled() {
                 break;
@@ -280,13 +310,17 @@ impl<'a> Pipeline<'a> {
                 match lrc_state(track) {
                     LrcState::Valid => existing += 1,
                     LrcState::Missing | LrcState::Untimed => {
-                        missing += 1;
-                        self.ui.info(format!("would look up {key}"));
+                        if audio::read_info(track).is_ok_and(|info| misses.recent(&info)) {
+                            recent += 1;
+                        } else {
+                            missing += 1;
+                            self.ui.info(format!("would look up {key}"));
+                        }
                     }
                 }
                 continue;
             }
-            match lyrics::fetch_lyrics(track, &audio::read_info, self.api) {
+            match lyrics::fetch_lyrics(track, &audio::read_info, self.api, &mut misses) {
                 Ok(result) => {
                     if result.removed_untimed {
                         self.ui.warn(format!("removed LRC without timestamps: {key}"));
@@ -295,6 +329,11 @@ impl<'a> Pipeline<'a> {
                         Status::Existing => {
                             existing += 1;
                             self.ui.detail(format!("existing {key}"));
+                            continue;
+                        }
+                        Status::RecentlyNotFound => {
+                            recent += 1;
+                            self.ui.detail(format!("not looked up, no lyrics last time: {key}"));
                             continue;
                         }
                         Status::Downloaded => {
@@ -312,8 +351,109 @@ impl<'a> Pipeline<'a> {
             std::thread::sleep(LYRICS_PAUSE);
         }
         bar.finish_and_clear();
+        if !dry_run && let Err(err) = misses.save(&self.misses) {
+            self.fail("Lyrics", &self.misses, format!("{err:#}"));
+        }
         let missing_label = if dry_run { "to look up" } else { "not found" };
-        self.ui.info(format!("lyrics: {existing} existing, {downloaded} downloaded, {missing} {missing_label}"));
+        let mut summary = format!("lyrics: {existing} existing, {downloaded} downloaded, {missing} {missing_label}");
+        if recent > 0 {
+            summary.push_str(&format!(", {recent} not looked up (no lyrics within {} days)", opts.lyrics_retry_days));
+        }
+        self.ui.info(summary);
+    }
+
+    fn check(&self, source: &Path, dest: &Path, tracks: &[PathBuf], opts: &Options) {
+        let fix = opts.fix && !opts.dry_run;
+        let albums = group_albums(tracks);
+        let relatives: BTreeSet<PathBuf> =
+            albums.keys().map(|album| album.strip_prefix(source).unwrap_or(album).to_path_buf()).collect();
+        let (mut compared, mut differ, mut not_encoded, mut unfinished, mut marked) = (0, 0, 0, 0, 0);
+        let bar = self.ui.bar(albums.len() as u64, "check");
+        for (album, members) in &albums {
+            if self.cancelled() {
+                break;
+            }
+            bar.inc(1);
+            let relative = album.strip_prefix(source).unwrap_or(album);
+            let label = rel_or_root(relative);
+            match album_state(source, dest, album) {
+                AlbumState::New => {
+                    not_encoded += 1;
+                    self.ui.detail(format!("not encoded yet: {label}"));
+                    continue;
+                }
+                AlbumState::Incomplete => {
+                    unfinished += 1;
+                    self.ui.detail(format!("unfinished, the next run finishes it: {label}"));
+                    continue;
+                }
+                AlbumState::Done => {}
+            }
+            bar.set_message(label.clone());
+            compared += 1;
+            let found = match check::check_album(source, dest, relative, members) {
+                Ok(found) => found,
+                Err(err) => {
+                    self.fail("Check", album, format!("{err:#}"));
+                    continue;
+                }
+            };
+            if found.is_clean() {
+                continue;
+            }
+            differ += 1;
+            let mut parts = Vec::new();
+            for (count, what) in [
+                (found.missing.len(), "missing"),
+                (found.changed.len(), "with new audio"),
+                (found.retagged.len(), "retagged"),
+                (found.extra.len(), "without a source track"),
+            ] {
+                if count > 0 {
+                    parts.push(format!("{count} {what}"));
+                }
+            }
+            self.ui.warn(format!("{label}: {}", parts.join(", ")));
+            for (what, paths) in
+                [("missing", &found.missing), ("new audio", &found.changed), ("retagged", &found.retagged)]
+            {
+                for path in paths {
+                    self.ui.detail(format!("{what}: {}", rel(source, path)));
+                }
+            }
+            for path in &found.extra {
+                self.ui.detail(format!("no source track: {}", rel(dest, path)));
+            }
+            if !fix {
+                continue;
+            }
+            match check::fix(source, dest, &found) {
+                Ok(done) => {
+                    marked += usize::from(done.marked);
+                    self.ui.ok(format!(
+                        "{label}: tags updated on {}, {} extra removed{}",
+                        done.retagged,
+                        done.removed,
+                        if done.marked { ", marked for encoding" } else { "" }
+                    ));
+                }
+                Err(err) => self.fail("Check", album, format!("{err:#}")),
+            }
+        }
+        bar.finish_and_clear();
+        for orphan in check::orphans(dest, &relatives) {
+            self.ui.warn(format!("{}: no source album (delete it by hand if it is stale)", orphan.display()));
+        }
+        self.ui.info(format!(
+            "check: {compared} albums compared, {differ} differ, {not_encoded} not encoded yet, {unfinished} unfinished"
+        ));
+        if differ > 0 && !fix {
+            self.ui.info("run `korg check --fix` to update the destination");
+        }
+        if marked > 0 {
+            self.ui
+                .info(format!("{marked} albums marked: the next `korg run` or `korg encode` encodes what is missing"));
+        }
     }
 
     fn encode(
@@ -326,12 +466,7 @@ impl<'a> Pipeline<'a> {
         counts: &mut Counts,
     ) -> BTreeSet<PathBuf> {
         let mut affected = BTreeSet::new();
-        let mut albums: BTreeMap<&Path, Vec<&PathBuf>> = BTreeMap::new();
-        for track in tracks {
-            if let Some(parent) = track.parent() {
-                albums.entry(parent).or_default().push(track);
-            }
-        }
+        let albums = group_albums(tracks);
         let mut todo = Vec::new();
         for (album, members) in albums {
             let relative = album.strip_prefix(source).unwrap_or(album).to_path_buf();
@@ -355,7 +490,7 @@ impl<'a> Pipeline<'a> {
             } else if opts.dry_run {
                 self.ui.info(format!("would encode {} ({size} tracks)", rel_or_root(&relative)));
             }
-            todo.push((relative, size, pending));
+            todo.push((relative, size, pending, state));
         }
         if counts.skipped_albums > 0 {
             self.ui.info(format!("{} albums skipped: destination folder exists", counts.skipped_albums));
@@ -363,7 +498,7 @@ impl<'a> Pipeline<'a> {
         if opts.dry_run {
             return affected;
         }
-        let total: usize = todo.iter().map(|(_, _, pending)| pending.len()).sum();
+        let total: usize = todo.iter().map(|(_, _, pending, _)| pending.len()).sum();
         let Some(encoder) = encoder else { return affected };
         let pool = match rayon::ThreadPoolBuilder::new().num_threads(opts.jobs).build() {
             Ok(pool) => pool,
@@ -373,13 +508,18 @@ impl<'a> Pipeline<'a> {
             }
         };
         let bar = self.ui.bar(total as u64, "encode");
-        for (relative, size, pending) in todo {
+        for (relative, size, pending, state) in todo {
             if self.cancelled() {
                 break;
             }
             let label = rel_or_root(&relative);
             bar.set_message(label.clone());
             let marker = dest.join(&relative).join(INCOMPLETE_MARKER);
+            if state == AlbumState::Incomplete
+                && let Err(err) = remove_leftovers(&dest.join(&relative))
+            {
+                self.fail("Encode", &dest.join(&relative), format!("remove temporary files: {err:#}"));
+            }
             if let Err(err) = atomic_write(&marker, MARKER_TEXT.as_bytes()) {
                 self.fail("Encode", &marker, format!("{err:#}"));
                 bar.inc(pending.len() as u64);
@@ -491,8 +631,9 @@ impl<'a> Pipeline<'a> {
         self.ui.info(format!("assets: {copied} {verb}, {unchanged} up to date"));
     }
 
-    fn gain(&self, source: &Path, dest: &Path, affected: &BTreeSet<PathBuf>, rsgain: Option<&Path>, dry_run: bool) {
-        let commands = gain::rsgain_commands(source, dest);
+    fn gain(&self, source: &Path, dest: &Path, affected: &BTreeSet<PathBuf>, rsgain: Option<&Path>, opts: &Options) {
+        let dry_run = opts.dry_run;
+        let commands = gain::rsgain_commands(source, dest, opts.rescan_gain);
         if dry_run {
             for args in &commands {
                 self.ui.info(format!("would run: rsgain {}", args.join(" ")));
@@ -544,10 +685,11 @@ fn lrc_state(track: &Path) -> LrcState {
 /// in place. An album interrupted by Ctrl+C, a crash or a failed track keeps it, so the next
 /// run finishes that album instead of skipping it.
 pub const INCOMPLETE_MARKER: &str = ".korg-incomplete";
-const MARKER_TEXT: &str = "This album was not fully encoded. The next `korg run` or `korg encode` finishes it.\n";
+pub(crate) const MARKER_TEXT: &str =
+    "This album was not fully encoded. The next `korg run` or `korg encode` finishes it.\n";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AlbumState {
+pub(crate) enum AlbumState {
     /// Not encoded yet.
     New,
     /// Started by an earlier run that did not finish it.
@@ -556,7 +698,7 @@ enum AlbumState {
     Done,
 }
 
-fn album_state(source: &Path, dest: &Path, album: &Path) -> AlbumState {
+pub(crate) fn album_state(source: &Path, dest: &Path, album: &Path) -> AlbumState {
     let target = dest.join(album.strip_prefix(source).unwrap_or(album));
     if target.join(INCOMPLETE_MARKER).is_file() {
         AlbumState::Incomplete
@@ -567,8 +709,38 @@ fn album_state(source: &Path, dest: &Path, album: &Path) -> AlbumState {
     }
 }
 
+/// Deletes temporary files and folders (`.korg-*`) a killed run left in an unfinished album.
+/// Safe because the library lock keeps any other korg out of this folder.
+fn remove_leftovers(album: &Path) -> Result<()> {
+    for entry in fs::read_dir(album)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with(".korg-") || name == INCOMPLETE_MARKER {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Tracks grouped by the folder they sit in: korg's unit of an album.
+fn group_albums(tracks: &[PathBuf]) -> BTreeMap<&Path, Vec<&PathBuf>> {
+    let mut albums: BTreeMap<&Path, Vec<&PathBuf>> = BTreeMap::new();
+    for track in tracks {
+        if let Some(parent) = track.parent() {
+            albums.entry(parent).or_default().push(track);
+        }
+    }
+    albums
+}
+
 /// Where a source track ends up: FLAC becomes `.opus`, MP3 keeps its name.
-fn target_for(source: &Path, dest: &Path, track: &Path) -> PathBuf {
+pub(crate) fn target_for(source: &Path, dest: &Path, track: &Path) -> PathBuf {
     let target = dest.join(track.strip_prefix(source).unwrap_or(track));
     if is_mp3(track) { target } else { target.with_extension("opus") }
 }
@@ -613,7 +785,7 @@ pub fn is_track(path: &Path) -> bool {
     matches!(extension(path).as_str(), "flac" | "mp3")
 }
 
-fn is_mp3(path: &Path) -> bool {
+pub(crate) fn is_mp3(path: &Path) -> bool {
     extension(path) == "mp3"
 }
 
@@ -674,6 +846,21 @@ mod tests {
         assert_eq!(album_state(&source, &dest, &source), AlbumState::Done);
         fs::write(dest.join(INCOMPLETE_MARKER), "").unwrap();
         assert_eq!(album_state(&source, &dest, &source), AlbumState::Incomplete);
+    }
+
+    #[test]
+    fn leftovers_of_a_killed_run_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let album = dir.path();
+        fs::create_dir_all(album.join(".korg-AbC123")).unwrap();
+        fs::write(album.join(".korg-AbC123/output.opus"), "x").unwrap();
+        for name in [".korg-XyZ", INCOMPLETE_MARKER, "01.opus", ".hidden"] {
+            fs::write(album.join(name), "x").unwrap();
+        }
+        remove_leftovers(album).unwrap();
+        let mut left: Vec<_> = fs::read_dir(album).unwrap().map(|e| e.unwrap().file_name()).collect();
+        left.sort();
+        assert_eq!(left, [".hidden", INCOMPLETE_MARKER, "01.opus"]);
     }
 
     #[test]

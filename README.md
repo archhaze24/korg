@@ -53,8 +53,13 @@ With this, Opus files get R128 tags (the loudness tags Opus players read):
 
 ```ini
 [Opus]
-OpusMode=r
+OpusMode=s
 ```
+
+Mode `s` stores the gains relative to -23 LUFS, as the Opus tag standard (RFC 7845) defines them. Mode `r` writes the
+same tags relative to -18 LUFS: players that follow the standard then play Opus files 5 dB louder than the FLAC
+originals. If your `opus.ini` says `OpusMode=r`, change it and run `korg gain --rescan-gain` once with your usual
+`-s` and `-d`: it measures every album again and rewrites only the loudness tags.
 
 In a folder that mixes Opus and MP3, rsgain ignores `[Opus]` and writes plain ReplayGain tags. Write `[Global]`
 instead of `[Opus]` to get R128 tags there too.

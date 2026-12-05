@@ -23,6 +23,7 @@ tag as the GitHub release notes.
 - A track LRCLIB had no synced lyrics for is looked up again only after 7 days, so repeated runs no longer query LRCLIB for every such track. Change the wait with `--lyrics-retry-days N` (`0` looks every track up).
 - A folder with several cover candidates uses `cover.*` and leaves the others alone instead of failing, so a `folder.jpg` from Windows Media Player no longer blocks the album.
 - Resuming an unfinished album also deletes the temporary files a killed run left in it.
+- The README now recommends `OpusMode=s` for the rsgain `opus` preset instead of `OpusMode=r`. Mode `r` stores R128 gains relative to -18 LUFS, so players that follow the Opus tag standard (-23 LUFS) play such files 5 dB too loud. korg itself is unchanged. To fix a library tagged with mode `r`: change `OpusMode` in your `opus.ini` and run `korg gain --rescan-gain` once with your usual `-s` and `-d`; it rewrites only the loudness tags.
 
 ### Fixed
 

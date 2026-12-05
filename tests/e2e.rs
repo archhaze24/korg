@@ -149,7 +149,7 @@ impl Fixture {
             home.join(".config").join("rsgain").join("presets")
         };
         fs::create_dir_all(&presets).unwrap();
-        fs::write(presets.join("opus.ini"), "[Opus]\nOpusMode=r\n").unwrap();
+        fs::write(presets.join("opus.ini"), "[Opus]\nOpusMode=s\n").unwrap();
         Command::new(env!("CARGO_BIN_EXE_korg"))
             .args(args)
             .arg("--source")

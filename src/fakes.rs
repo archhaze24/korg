@@ -99,29 +99,29 @@ pub fn analyze_flac(path: &Path) -> Result<Analysis> {
     // Short tracks: analyze all of them.
     let skip = if total > rate * (SKIP_SECONDS + 20) { rate * SKIP_SECONDS } else { 0 };
     let wanted = rate * ANALYZE_SECONDS;
-    let scale = 1.0 / f64::from(1u32 << (info.bits_per_sample - 1));
-    let mut mono = Vec::with_capacity(usize::try_from(wanted).unwrap_or(0));
-    let mut seen = 0u64;
+    let scale = (1.0 / f64::from(1u32 << (info.bits_per_sample - 1))) as f32;
+    let mut spectrum = Spectrum::new(info.sample_rate, info.channels as usize);
+    let mut frame = vec![0.0f32; info.channels as usize];
+    let (mut seen, mut used) = (0u64, 0u64);
     let mut bits_or = 0i32;
     let mut blocks = reader.blocks();
     let mut buffer = Vec::new();
-    while (mono.len() as u64) < wanted {
+    while used < wanted {
         let Some(block) = blocks.read_next_or_eof(buffer).with_context(|| format!("decode {}", path.display()))? else {
             break;
         };
-        let channels = block.channels();
         for i in 0..block.duration() as usize {
             seen += 1;
-            if seen <= skip {
+            if seen <= skip || used >= wanted {
                 continue;
             }
-            let mut sum = 0i64;
-            for ch in 0..channels {
-                let sample = block.channel(ch)[i];
+            used += 1;
+            for (ch, slot) in frame.iter_mut().enumerate() {
+                let sample = block.channel(ch as u32)[i];
                 bits_or |= sample;
-                sum += i64::from(sample);
+                *slot = sample as f32 * scale;
             }
-            mono.push((sum as f64 / f64::from(channels) * scale) as f32);
+            spectrum.push(&frame);
         }
         buffer = block.into_buffer();
     }
@@ -130,47 +130,92 @@ pub fn analyze_flac(path: &Path) -> Result<Analysis> {
         sample_rate: info.sample_rate,
         bits: info.bits_per_sample,
         used_bits,
-        cutoff: find_cutoff(&mono, info.sample_rate),
+        cutoff: cutoff_of(&spectrum.levels(), info.sample_rate),
     })
 }
 
-/// Average power spectrum in dB per [`BAND_HZ`] band, from 0 Hz up to Nyquist.
-fn band_levels(samples: &[f32], sample_rate: u32) -> Vec<f64> {
-    let size = (sample_rate as usize / 12).next_power_of_two();
-    if samples.len() < size {
-        return Vec::new();
-    }
-    let fft = FftPlanner::<f32>::new().plan_fft_forward(size);
-    let window: Vec<f32> =
-        (0..size).map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / size as f32).cos()).collect();
-    let mut power = vec![0.0f64; size / 2];
-    let mut buffer = vec![Complex::new(0.0f32, 0.0); size];
-    let mut frames = 0usize;
-    for chunk in samples.chunks_exact(size) {
-        for ((slot, sample), w) in buffer.iter_mut().zip(chunk).zip(&window) {
-            *slot = Complex::new(sample * w, 0.0);
+/// Running average of the power spectrum, summed over the channels, fed one sample frame at
+/// a time so that memory does not grow with the length or sample rate of a track. Summing
+/// powers (instead of mixing to mono first) keeps treble that is out of phase between the
+/// channels.
+struct Spectrum {
+    sample_rate: u32,
+    fft: std::sync::Arc<dyn rustfft::Fft<f32>>,
+    window: Vec<f32>,
+    pending: Vec<Vec<f32>>,
+    buffer: Vec<Complex<f32>>,
+    power: Vec<f64>,
+    frames: usize,
+}
+
+impl Spectrum {
+    fn new(sample_rate: u32, channels: usize) -> Self {
+        // About 12 Hz per bin at any sample rate.
+        let size = (sample_rate as usize / 12).next_power_of_two();
+        let window =
+            (0..size).map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / size as f32).cos()).collect();
+        Self {
+            sample_rate,
+            fft: FftPlanner::<f32>::new().plan_fft_forward(size),
+            window,
+            pending: vec![Vec::with_capacity(size); channels.max(1)],
+            buffer: vec![Complex::new(0.0, 0.0); size],
+            power: vec![0.0; size / 2],
+            frames: 0,
         }
-        fft.process(&mut buffer);
-        for (total, bin) in power.iter_mut().zip(&buffer) {
-            *total += f64::from(bin.norm_sqr());
-        }
-        frames += 1;
     }
-    let bin_hz = f64::from(sample_rate) / size as f64;
-    let per_band = ((BAND_HZ / bin_hz).round() as usize).max(1);
-    power
-        .chunks(per_band)
-        .map(|band| {
-            let mean = band.iter().sum::<f64>() / (band.len() * frames) as f64;
-            10.0 * (mean + 1e-30).log10()
-        })
-        .collect()
+
+    /// Adds one sample per channel; every full window goes through the FFT.
+    fn push(&mut self, frame: &[f32]) {
+        for (pending, sample) in self.pending.iter_mut().zip(frame) {
+            pending.push(*sample);
+        }
+        if self.pending[0].len() < self.window.len() {
+            return;
+        }
+        for pending in &mut self.pending {
+            for ((slot, sample), w) in self.buffer.iter_mut().zip(pending.iter()).zip(&self.window) {
+                *slot = Complex::new(sample * w, 0.0);
+            }
+            self.fft.process(&mut self.buffer);
+            for (total, bin) in self.power.iter_mut().zip(&self.buffer) {
+                *total += f64::from(bin.norm_sqr());
+            }
+            pending.clear();
+        }
+        self.frames += 1;
+    }
+
+    /// Average power in dB per [`BAND_HZ`] band, from 0 Hz up to Nyquist; empty when not
+    /// even one window was filled.
+    fn levels(&self) -> Vec<f64> {
+        if self.frames == 0 {
+            return Vec::new();
+        }
+        let bin_hz = f64::from(self.sample_rate) / self.window.len() as f64;
+        let per_band = ((BAND_HZ / bin_hz).round() as usize).max(1);
+        self.power
+            .chunks(per_band)
+            .map(|band| {
+                let mean = band.iter().sum::<f64>() / (band.len() * self.frames) as f64;
+                10.0 * (mean + 1e-30).log10()
+            })
+            .collect()
+    }
+}
+
+/// The cutoff of mono `samples`, see [`cutoff_of`].
+pub fn find_cutoff(samples: &[f32], sample_rate: u32) -> Option<f64> {
+    let mut spectrum = Spectrum::new(sample_rate, 1);
+    for sample in samples {
+        spectrum.push(std::slice::from_ref(sample));
+    }
+    cutoff_of(&spectrum.levels(), sample_rate)
 }
 
 /// The highest frequency below which the spectrum is music and above which there is a
 /// drop of at least [`CLIFF_DB`] that never recovers. `None` for a natural spectrum.
-pub fn find_cutoff(samples: &[f32], sample_rate: u32) -> Option<f64> {
-    let levels = band_levels(samples, sample_rate);
+fn cutoff_of(levels: &[f64], sample_rate: u32) -> Option<f64> {
     let nyquist = f64::from(sample_rate) / 2.0;
     let bands = |hz: f64| (hz / BAND_HZ).round() as usize;
     let (below, slope) = (bands(BELOW_HZ), bands(SLOPE_HZ));
@@ -241,6 +286,21 @@ mod tests {
             let cutoff = find_cutoff(&noise(4, 44_100, Some(wall)), 44_100).expect("cutoff");
             assert!((cutoff - wall).abs() <= 400.0, "{wall}: {cutoff}");
         }
+    }
+
+    #[test]
+    fn treble_out_of_phase_between_channels_is_not_a_cutoff() {
+        // Left: full band. Right: the same lows with inverted highs, so a mono mix would end at 10 kHz.
+        let (full, low) = (noise(4, 44_100, None), noise(4, 44_100, Some(10_000.0)));
+        let mut mono = Spectrum::new(44_100, 1);
+        let mut stereo = Spectrum::new(44_100, 2);
+        for (l, low) in full.iter().zip(&low) {
+            let r = 2.0 * low - l;
+            mono.push(&[(l + r) / 2.0]);
+            stereo.push(&[*l, r]);
+        }
+        assert!(cutoff_of(&mono.levels(), 44_100).is_some());
+        assert_eq!(cutoff_of(&stereo.levels(), 44_100), None);
     }
 
     #[test]

@@ -50,6 +50,7 @@ korg run --skip lyrics,gain                      # leave steps out
 korg run --dry-run                               # show what would happen
 korg covers | lyrics | encode | gain             # one step only
 korg check [--fix]                               # compare the Opus library with the source
+korg fakes                                       # find FLACs made from MP3s, and fake hi-res
 korg restore-names                               # undo renames after a crash
 ```
 
@@ -106,6 +107,19 @@ valid), deletes the extra tracks, and marks albums with missing tracks or new au
 `.korg-incomplete` file from **encode**), so the next `korg run` encodes just those tracks. A renamed album folder
 is a new album to korg: it is encoded again, and `korg check` reports the old destination folder as having no
 source album. Delete such folders by hand; korg never does.
+
+## Fake FLACs
+
+`korg fakes` looks for FLACs in the source that were made from lossy files. An MP3 or AAC encoder cuts off
+the treble sharply (a 128 kbit/s MP3 near 16 kHz, 192 kbit/s near 19 kHz), while a real CD rip fades out
+gradually towards 22 kHz. korg decodes a minute of each FLAC (after the first 5 seconds) and lists every album with
+a track whose spectrum ends in such a cliff, with a guess of the source bitrate. It also reports fake hi-res: 24-bit files whose last 8 bits are always
+empty, and 88.2-192 kHz files with nothing above about 30 kHz (upsampled from 44.1 or 48 kHz).
+
+It changes nothing and may run next to a `korg run`. Treat a hit as a suspicion and look at a spectrogram (for
+example in Spek or Audacity) before deleting anything: a transcode shows a hard horizontal edge at the reported
+frequency with nothing above it all through the track, a real recording thins out unevenly. Transcodes from high-bitrate files (MP3 at 320 kbit/s or V0,
+AAC at 256 kbit/s) may keep content above 20 kHz and then are not found.
 
 ## Long paths
 

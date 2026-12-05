@@ -316,6 +316,64 @@ fn dry_run_changes_nothing() {
     assert!(text.contains("would encode"), "{text}");
 }
 
+/// White noise, which has content up to the Nyquist frequency like a real recording.
+fn noise_wav(path: &Path, seconds: f64) {
+    let rate = 44_100u32;
+    let frames = (f64::from(rate) * seconds) as u32;
+    let mut state = 0x2468_ace1_u32;
+    let mut data = Vec::new();
+    for _ in 0..frames * 2 {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        data.extend_from_slice(&(((state >> 16) as i16) / 3).to_le_bytes());
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    for value in [16u32.to_le_bytes(), [1, 0, 2, 0], rate.to_le_bytes(), (rate * 4).to_le_bytes(), [4, 0, 16, 0]] {
+        out.extend_from_slice(&value);
+    }
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&data);
+    fs::write(path, out).unwrap();
+}
+
+/// A FLAC decoded from a 128 kbit/s MP3 is reported, a real one is not.
+#[test]
+fn fakes_finds_a_flac_made_from_mp3() {
+    if !tools_available() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (source, scratch) = (root.path().join("lib"), root.path().join("scratch"));
+    fs::create_dir_all(source.join("Real")).unwrap();
+    fs::create_dir_all(source.join("Transcode")).unwrap();
+    fs::create_dir_all(&scratch).unwrap();
+    let wav = scratch.join("noise.wav");
+    noise_wav(&wav, 8.0);
+    run_ok(Command::new("flac").args(["-s", "-f", "-o"]).arg(source.join("Real/01.flac")).arg(&wav));
+    let (mp3, decoded) = (scratch.join("t.mp3"), scratch.join("t.wav"));
+    run_ok(Command::new("lame").args(["--quiet", "-b", "128"]).arg(&wav).arg(&mp3));
+    run_ok(Command::new("lame").args(["--quiet", "--decode"]).arg(&mp3).arg(&decoded));
+    run_ok(Command::new("flac").args(["-s", "-f", "-o"]).arg(source.join("Transcode/01.flac")).arg(&decoded));
+
+    let out = Command::new(env!("CARGO_BIN_EXE_korg"))
+        .args(["fakes", "--source"])
+        .arg(&source)
+        .env("XDG_STATE_HOME", root.path().join("state"))
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("Transcode: 1 of 1 tracks cut off at"), "{text}");
+    assert!(!text.contains("Real:"), "{text}");
+    assert!(text.contains("2 FLAC tracks in 2 albums checked, 1 suspect"), "{text}");
+    // Read-only: no destination folder appears.
+    assert!(!root.path().join("encoded").exists());
+}
+
 /// `korg check` finds nothing after a full run, then follows a retag and a renamed track.
 #[test]
 fn check_follows_retagged_and_renamed_tracks() {

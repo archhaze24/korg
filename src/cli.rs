@@ -41,6 +41,8 @@ pub enum Command {
     Gain(CommonArgs),
     /// Compare encoded albums with the source: missing, retagged, re-ripped and extra tracks
     Check(CheckArgs),
+    /// Find FLACs made from MP3 or other lossy files, and fake hi-res (upsampled or padded)
+    Fakes(CommonArgs),
     /// Undo path shortening left behind by an interrupted ReplayGain run
     RestoreNames,
     /// Check that opusenc and rsgain are installed and configured
@@ -177,6 +179,7 @@ fn steps_for(command: &Command) -> Option<Steps> {
         }),
         Command::Gain(_) => only(|s| s.gain = true),
         Command::Check(_) => only(|s| s.check = true),
+        Command::Fakes(_) => only(|s| s.fakes = true),
         Command::RestoreNames | Command::Doctor(_) => None,
     }
 }
@@ -209,7 +212,9 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
             let (common, fix) = match command {
                 Command::Run(args) => (args.common, false),
                 Command::Check(args) => (args.common, args.fix),
-                Command::Covers(c) | Command::Lyrics(c) | Command::Encode(c) | Command::Gain(c) => (c, false),
+                Command::Covers(c) | Command::Lyrics(c) | Command::Encode(c) | Command::Gain(c) | Command::Fakes(c) => {
+                    (c, false)
+                }
                 Command::RestoreNames | Command::Doctor(_) => unreachable!(),
             };
             let cancel = Arc::new(AtomicBool::new(false));

@@ -21,6 +21,7 @@ use crate::audio;
 use crate::check;
 use crate::cover;
 use crate::encode::Encoder;
+use crate::fakes;
 use crate::fsutil::{atomic_write, lock_libraries, overlaps, resolve_path};
 use crate::gain;
 use crate::lyrics::{self, LyricsApi, MissCache, Status};
@@ -40,23 +41,33 @@ pub struct Steps {
     pub gain: bool,
     /// Compare encoded albums with the source (`korg check`); not part of `run`.
     pub check: bool,
+    /// Look for FLACs made from lossy audio (`korg fakes`); read-only, not part of `run`.
+    pub fakes: bool,
 }
 
 impl Steps {
     pub fn all() -> Self {
-        Self { covers: true, lyrics: true, encode: true, assets: true, gain: true, check: false }
+        Self { covers: true, lyrics: true, encode: true, assets: true, gain: true, check: false, fakes: false }
     }
 
     pub fn none() -> Self {
-        Self { covers: false, lyrics: false, encode: false, assets: false, gain: false, check: false }
+        Self { covers: false, lyrics: false, encode: false, assets: false, gain: false, check: false, fakes: false }
     }
 
     fn uses_dest(&self) -> bool {
         self.encode || self.assets || self.gain || self.check
     }
 
+    /// Anything besides read-only analysis, so the libraries need the lock.
+    fn writes(&self) -> bool {
+        self.covers || self.lyrics || self.uses_dest()
+    }
+
     fn count(&self) -> usize {
-        [self.covers, self.lyrics, self.check, self.encode, self.assets, self.gain].into_iter().filter(|&s| s).count()
+        [self.fakes, self.covers, self.lyrics, self.check, self.encode, self.assets, self.gain]
+            .into_iter()
+            .filter(|&s| s)
+            .count()
     }
 }
 
@@ -130,7 +141,7 @@ impl<'a> Pipeline<'a> {
             bail!("Source and destination must not overlap: {} / {}", source.display(), dest.display());
         }
         // Held until the run ends. A dry run changes nothing and may run next to a real one.
-        let _lock = if opts.dry_run {
+        let _lock = if opts.dry_run || !steps.writes() {
             None
         } else {
             let folders: &[&Path] = if steps.uses_dest() { &[&source, &dest] } else { &[&source] };
@@ -148,7 +159,7 @@ impl<'a> Pipeline<'a> {
         } else {
             None
         };
-        if self.journal.exists() {
+        if steps.writes() && self.journal.exists() {
             bail!("Pending filename restoration ({}): run `korg restore-names` first", self.journal.display());
         }
         if opts.jobs < 1 {
@@ -189,6 +200,10 @@ impl<'a> Pipeline<'a> {
         };
         let mut counts = Counts::default();
         let mut affected = BTreeSet::new();
+        if steps.fakes {
+            next("FLACs made from lossy or lower-resolution audio");
+            self.fakes(&source, &tracks, opts);
+        }
         if steps.covers {
             next("Covers");
             self.covers(&source, &files, opts.dry_run);
@@ -372,6 +387,107 @@ impl<'a> Pipeline<'a> {
             summary.push_str(&format!(", {recent} not looked up (no lyrics within {} days)", opts.lyrics_retry_days));
         }
         self.ui.info(summary);
+    }
+
+    fn fakes(&self, source: &Path, tracks: &[PathBuf], opts: &Options) {
+        let flacs: Vec<&PathBuf> = tracks.iter().filter(|t| !is_mp3(t)).collect();
+        let pool = match rayon::ThreadPoolBuilder::new().num_threads(opts.jobs).build() {
+            Ok(pool) => pool,
+            Err(err) => {
+                self.fail("Fakes", source, err);
+                return;
+            }
+        };
+        let bar = self.ui.bar(flacs.len() as u64, "fakes");
+        let results: Vec<(&PathBuf, Option<Result<fakes::Analysis>>)> = pool.install(|| {
+            flacs
+                .par_iter()
+                .map(|track| {
+                    if self.cancelled() {
+                        return (*track, None);
+                    }
+                    let result = fakes::analyze_flac(track);
+                    bar.inc(1);
+                    (*track, Some(result))
+                })
+                .collect()
+        });
+        bar.finish_and_clear();
+        let mut albums: BTreeMap<&Path, Vec<fakes::Analysis>> = BTreeMap::new();
+        for (track, result) in results {
+            match result {
+                Some(Ok(analysis)) => {
+                    let cutoff = analysis.cutoff.map_or("none".to_string(), |c| format!("{:.1} kHz", c / 1000.0));
+                    self.ui.detail(format!(
+                        "{}: {} Hz, {} of {} bits used, cutoff {cutoff}",
+                        rel(source, track),
+                        analysis.sample_rate,
+                        analysis.used_bits,
+                        analysis.bits
+                    ));
+                    albums.entry(track.parent().unwrap_or(source)).or_default().push(analysis);
+                }
+                Some(Err(err)) => self.fail("Fakes", track, format!("{err:#}")),
+                None => {}
+            }
+        }
+        let khz = |values: &[f64]| {
+            let (low, high) = values.iter().fold((f64::MAX, f64::MIN), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
+            if (high - low).abs() < 50.0 {
+                format!("{:.1} kHz", low / 1000.0)
+            } else {
+                format!("{:.1}-{:.1} kHz", low / 1000.0, high / 1000.0)
+            }
+        };
+        let mut suspects = 0;
+        for (album, analyses) in &albums {
+            let label = rel_or_root(album.strip_prefix(source).unwrap_or(album));
+            let total = analyses.len();
+            let (mut lossy, mut upsampled, mut padded) = (Vec::new(), Vec::new(), Vec::new());
+            for analysis in analyses {
+                match analysis.verdict() {
+                    fakes::Verdict::Lossy { cutoff } => lossy.push(cutoff),
+                    fakes::Verdict::Upsampled { cutoff } => upsampled.push((cutoff, analysis.sample_rate)),
+                    fakes::Verdict::Padded { used_bits, bits } => padded.push((used_bits, bits)),
+                    fakes::Verdict::Clean => {}
+                }
+            }
+            if lossy.is_empty() && upsampled.is_empty() && padded.is_empty() {
+                continue;
+            }
+            suspects += 1;
+            if !lossy.is_empty() {
+                let mut sorted = lossy.clone();
+                sorted.sort_by(f64::total_cmp);
+                let typical = sorted[sorted.len() / 2];
+                self.ui.warn(format!(
+                    "{label}: {} of {total} tracks cut off at {}, like {}",
+                    lossy.len(),
+                    khz(&lossy),
+                    fakes::bitrate_guess(typical)
+                ));
+            }
+            if !upsampled.is_empty() {
+                let cutoffs: Vec<f64> = upsampled.iter().map(|(c, _)| *c).collect();
+                self.ui.warn(format!(
+                    "{label}: {} of {total} tracks are {} kHz with nothing above {}: upsampled from 44.1 or 48 kHz",
+                    upsampled.len(),
+                    upsampled[0].1 / 1000,
+                    khz(&cutoffs)
+                ));
+            }
+            if let Some((used, bits)) = padded.first() {
+                self.ui.warn(format!(
+                    "{label}: {} of {total} tracks are {bits}-bit with only {used} bits used",
+                    padded.len()
+                ));
+            }
+        }
+        let checked: usize = albums.values().map(Vec::len).sum();
+        self.ui.info(format!("fakes: {checked} FLAC tracks in {} albums checked, {suspects} suspect", albums.len()));
+        if suspects > 0 {
+            self.ui.info("these are suspicions: look at a spectrogram before deleting anything");
+        }
     }
 
     fn check(&self, source: &Path, dest: &Path, tracks: &[PathBuf], opts: &Options) {

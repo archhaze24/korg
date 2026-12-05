@@ -8,6 +8,7 @@ pub mod check;
 pub mod cli;
 pub mod cover;
 pub mod encode;
+pub mod fakes;
 pub mod fsutil;
 pub mod gain;
 pub mod lyrics;

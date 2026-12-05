@@ -78,8 +78,8 @@ had nothing for is looked up again after 7 days (`--lyrics-retry-days N`, `0` fo
 stay fast but still pick up lyrics added later.
 
 **encode.** Albums run one after another, tracks inside an album in parallel. Tags and artwork are kept; ReplayGain
-and encoder tags are dropped, embedded JPEG artwork that is too big is shrunk in the Opus file by the rules for
-`cover.jpg`, and the FLAC is never modified. A duration that differs by more than 0.1 s is an
+and encoder tags are dropped, embedded artwork that is too big is shrunk in the Opus file by the rules for
+`cover.jpg` and stored as a JPEG (a PNG with transparency stays as it is), and the FLAC is never modified. A duration that differs by more than 0.1 s is an
 error (`--allow-duration-mismatch` makes it a warning). The destination mirrors the source folder layout. An album
 is skipped if its folder already exists in the destination, nothing else is checked: delete the folder to redo it.
 The exception is an album that was not finished (Ctrl+C, a crash or a failed track): its folder holds a

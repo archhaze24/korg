@@ -117,15 +117,19 @@ pub fn process_cover(path: &Path, dry_run: bool) -> Result<CoverOutcome> {
     Ok(CoverOutcome { target, before: raw.len(), after: cleaned.len(), changed })
 }
 
-/// Shrinks artwork embedded in a track by the rules for `cover.jpg`: a JPEG with a side over
-/// 2000 px is resized, one over 1.5 MiB is re-encoded when that saves 10% or more. Returns
-/// `None` when the picture should stay as it is, including any format other than JPEG.
+/// Shrinks artwork embedded in a track by the rules for `cover.jpg`: a picture with a side
+/// over 2000 px is resized, one over 1.5 MiB is re-encoded when that saves 10% or more, and
+/// the result is always a JPEG. Returns `None` when the picture should stay as it is: a
+/// format other than JPEG or PNG, or a PNG with transparency, which JPEG cannot keep.
 pub fn shrink_picture(data: &[u8]) -> Result<Option<Vec<u8>>> {
     let reader = ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()?;
-    if reader.format() != Some(ImageFormat::Jpeg) {
+    if !matches!(reader.format(), Some(ImageFormat::Jpeg | ImageFormat::Png)) {
         return Ok(None);
     }
     let mut decoder = reader.into_decoder()?;
+    if decoder.color_type().has_alpha() {
+        return Ok(None);
+    }
     let (width, height) = decoder.dimensions();
     let oversized = width.max(height) > MAX_SIDE;
     if !oversized && data.len() <= MAX_BYTES {
@@ -387,7 +391,19 @@ mod tests {
         let heavy = noisy_jpeg(1200, 98);
         let smaller = shrink_picture(&heavy).unwrap().expect("re-encoded");
         assert!(smaller.len() < heavy.len());
-        assert!(shrink_picture(b"\x89PNG\r\n\x1a\n not a jpeg").unwrap().is_none());
+        assert!(shrink_picture(b"GIF89a not supported").unwrap().is_none());
+        // A big PNG becomes a resized JPEG; one with transparency stays.
+        let png = |img: image::DynamicImage| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut out, ImageFormat::Png).unwrap();
+            out.into_inner()
+        };
+        let big_png = png(image::RgbImage::from_pixel(2400, 1200, image::Rgb([9, 9, 9])).into());
+        let converted = shrink_picture(&big_png).unwrap().expect("converted");
+        assert_eq!(image::guess_format(&converted).unwrap(), ImageFormat::Jpeg);
+        assert_eq!(image::load_from_memory(&converted).unwrap().width(), 2000);
+        let alpha = png(image::RgbaImage::from_pixel(2400, 1200, image::Rgba([9, 9, 9, 0])).into());
+        assert!(shrink_picture(&alpha).unwrap().is_none());
     }
 
     #[test]

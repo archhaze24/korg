@@ -54,8 +54,8 @@ korg fakes                                       # find FLACs made from MP3s, an
 korg restore-names                               # undo renames after a crash
 ```
 
-Source and destination can also come from `KORG_SOURCE` and `KORG_DEST`. `-j` sets parallel encodes per album
-(default: CPU cores minus 2), `--bitrate` the Opus bitrate in kbit/s (default 160; albums already encoded are not
+Source and destination can also come from `KORG_SOURCE` and `KORG_DEST`. `-j` sets parallel jobs (encodes per
+album, tracks analyzed by `fakes`; default: CPU cores minus 2), `--bitrate` the Opus bitrate in kbit/s (default 160; albums already encoded are not
 redone; delete their destination folders and the next run redoes them), `-v` prints every checked file.
 
 A second korg started on the same folders stops with an error. Don't edit the source in Picard meanwhile. Hidden files and folders
@@ -113,19 +113,21 @@ source album. Delete such folders by hand; korg never does.
 `korg fakes` looks for FLACs in the source that were made from lossy files. An MP3 or AAC encoder cuts off
 the treble sharply (a 128 kbit/s MP3 near 16 kHz, 192 kbit/s near 19 kHz), while a real CD rip fades out
 gradually towards 22 kHz. korg decodes a minute of each FLAC (after the first 5 seconds) and lists every album with
-a track whose spectrum ends in such a cliff, with a guess of the source bitrate. It also reports fake hi-res: 24-bit files whose last 8 bits are always
-empty, and 88.2-192 kHz files with nothing above about 30 kHz (upsampled from 44.1 or 48 kHz).
+a track whose spectrum ends in such a cliff, with a guess of the source bitrate. It also reports fake hi-res:
+24-bit files whose last 8 bits are always empty, and 88.2-192 kHz files with nothing above about 30 kHz (upsampled
+from 44.1 or 48 kHz).
 
 It changes nothing and may run next to a `korg run`. Treat a hit as a suspicion and look at a spectrogram (for
 example in Spek or Audacity) before deleting anything: a transcode shows a hard horizontal edge at the reported
-frequency with nothing above it all through the track, a real recording thins out unevenly. Transcodes from high-bitrate files (MP3 at 320 kbit/s or V0,
-AAC at 256 kbit/s) may keep content above 20 kHz and then are not found.
+frequency with nothing above it all through the track, a real recording thins out unevenly. Transcodes from
+high-bitrate files (MP3 at 320 kbit/s or V0, AAC at 256 kbit/s) may keep content above 20 kHz and then are not
+found.
 
 ## Long paths
 
 If `opusenc` says a path was not found, the track is copied to a short temporary path and encoded there. Such
-albums are renamed to short names in both libraries for the rsgain run and renamed back. The renames are journaled; Ctrl+C and
-errors restore them. After a crash the next run refuses to start until `korg restore-names`.
+albums are renamed to short names in both libraries for the rsgain run and renamed back. The renames are
+journaled; Ctrl+C and errors restore them. After a crash the next run refuses to start until `korg restore-names`.
 
 ## Exit codes
 

@@ -70,7 +70,7 @@ pub struct CommonArgs {
     #[arg(short, long, env = "KORG_DEST", default_value = "encoded", value_name = "DIR")]
     pub dest: PathBuf,
 
-    /// Parallel encodes per album [default: CPU cores - 2]
+    /// Parallel jobs: encodes per album, tracks analyzed by `fakes` [default: CPU cores - 2]
     #[arg(short, long, value_name = "N")]
     pub jobs: Option<usize>,
 

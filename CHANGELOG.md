@@ -18,7 +18,7 @@ tag as the GitHub release notes.
 ### Changed
 
 - Lyrics of tracks with several credited artists are found: the first credited artist is enough to match ("A feat. B" matches "A" or "A/B"), and LRCLIB is searched for it when the full credit finds nothing.
-- The gain step scans only folders where some track has no ReplayGain tags yet (`rsgain -S`), so a run after adding one album no longer rewrites the tags of the whole library. `--rescan-gain` scans everything again.
+- The gain step scans only folders where some track has no ReplayGain tags yet (`rsgain -S`), so a run after adding one album no longer rewrites the tags of the whole library. `--rescan-gain` scans everything again. This needs rsgain 3.1 or newer, which `korg doctor` now checks.
 - A track LRCLIB had no synced lyrics for is looked up again only after 7 days, so repeated runs no longer query LRCLIB for every such track. Change the wait with `--lyrics-retry-days N` (`0` looks every track up).
 - A folder with several cover candidates uses `cover.*` and leaves the others alone instead of failing, so a `folder.jpg` from Windows Media Player no longer blocks the album.
 - Resuming an unfinished album also deletes the temporary files a killed run left in it.

@@ -25,7 +25,7 @@ Prebuilt archives are on the [releases page](https://github.com/archhaze24/korg/
 korg calls two external tools, so install them too (Homebrew installs them with the formula):
 
 - [`opusenc`](https://opus-codec.org/downloads/) (opus-tools)
-- [`rsgain`](https://github.com/complexlogic/rsgain) with a preset named `opus`
+- [`rsgain`](https://github.com/complexlogic/rsgain) 3.1 or newer, with a preset named `opus`
 
 The gain step runs `rsgain easy -p opus`, so create `opus.ini` in rsgain's presets folder:
 `~/.config/rsgain/presets/` (Linux), `~/Library/rsgain/presets/` (macOS), `%USERPROFILE%\.rsgain\presets\` (Windows).
@@ -39,7 +39,7 @@ OpusMode=r
 rsgain ignores `[Opus]` in a folder that mixes Opus and MP3 and writes plain ReplayGain tags there. Use
 `[Global]` instead of `[Opus]` if you want R128 everywhere.
 
-`korg doctor` checks the tools and the preset.
+`korg doctor` checks the tools, the rsgain version and the preset.
 
 ## Usage
 

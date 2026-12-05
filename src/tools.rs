@@ -40,6 +40,18 @@ fn first_line(command: &mut Command) -> String {
     }
 }
 
+/// The first rsgain with `-S` (skip folders that already have gain tags) in Easy Mode.
+const MIN_RSGAIN: (u32, u32) = (3, 1);
+
+/// `(major, minor)` from the first line of `rsgain --version`, such as "rsgain 3.8 - using:".
+fn rsgain_version(line: &str) -> Option<(u32, u32)> {
+    let rest = line.split_whitespace().skip_while(|word| !word.eq_ignore_ascii_case("rsgain")).nth(1)?;
+    let mut parts = rest.trim_start_matches('v').split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().and_then(|m| m.chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok());
+    Some((major, minor.unwrap_or(0)))
+}
+
 /// True when `rsgain` accepts `-p opus`. An empty scan folder is enough to find out.
 fn opus_preset_installed(rsgain: &Path) -> Result<bool> {
     let dir = tempfile::tempdir()?;
@@ -62,7 +74,15 @@ pub fn doctor(ui: &Ui, opusenc: Option<&Path>, rsgain: Option<&Path>) -> bool {
     }
     match locate("rsgain", rsgain) {
         Ok(path) => {
-            ui.ok(format!("rsgain: {} ({})", path.display(), first_line(Command::new(&path).arg("--version"))));
+            let version = first_line(Command::new(&path).arg("--version"));
+            ui.ok(format!("rsgain: {} ({version})", path.display()));
+            if rsgain_version(&version).is_some_and(|v| v < MIN_RSGAIN) {
+                healthy = false;
+                ui.error(format!(
+                    "rsgain {}.{} or newer is needed (the gain step uses `-S`): update rsgain",
+                    MIN_RSGAIN.0, MIN_RSGAIN.1
+                ));
+            }
             match opus_preset_installed(&path) {
                 Ok(true) => ui.ok("rsgain preset `opus` is installed"),
                 Ok(false) => {
@@ -89,4 +109,19 @@ pub fn doctor(ui: &Ui, opusenc: Option<&Path>, rsgain: Option<&Path>) -> bool {
         ui.warn(format!("pending rename journal {}: run `korg restore-names`", journal.display()));
     }
     healthy
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rsgain_versions_are_read_from_the_banner() {
+        assert_eq!(rsgain_version("rsgain 3.8 - using:"), Some((3, 8)));
+        assert_eq!(rsgain_version("rsgain v3.0.1"), Some((3, 0)));
+        assert_eq!(rsgain_version("rsgain 4"), Some((4, 0)));
+        assert_eq!(rsgain_version("failed to run: not found"), None);
+        assert!(rsgain_version("rsgain 3.0").unwrap() < MIN_RSGAIN);
+        assert!(rsgain_version("rsgain 3.10").unwrap() > MIN_RSGAIN);
+    }
 }

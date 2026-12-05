@@ -42,32 +42,36 @@ fn fnv1a(data: &[u8]) -> u64 {
 /// Locks each of `folders` (resolved paths) through a lock file in `lock_dir`, so a second
 /// korg working on the same library stops instead of racing the first one.
 pub fn lock_libraries(lock_dir: &Path, folders: &[&Path]) -> Result<LibraryLock> {
-    fs::create_dir_all(lock_dir).with_context(|| format!("create {}", lock_dir.display()))?;
     let mut files = Vec::new();
     for folder in folders {
-        let name = format!("{:016x}.lock", fnv1a(folder.as_os_str().as_encoded_bytes()));
-        let path = lock_dir.join(name);
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)
-            .with_context(|| format!("open {}", path.display()))?;
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(fs::TryLockError::WouldBlock) => {
-                anyhow::bail!("another korg is already working on {}", folder.display())
-            }
-            Err(fs::TryLockError::Error(err)) => {
-                return Err(err).with_context(|| format!("lock {}", path.display()));
-            }
+        match try_lock(lock_dir, folder)? {
+            Some(lock) => files.extend(lock._files),
+            None => anyhow::bail!("another korg is already working on {}", folder.display()),
         }
-        // For whoever looks at the folder: which library this lock is about.
-        file.set_len(0)?;
-        file.write_all(folder.display().to_string().as_bytes())?;
-        files.push(file);
     }
     Ok(LibraryLock { _files: files })
+}
+
+/// Takes the lock named after `key`, or returns `None` when another process holds it.
+pub fn try_lock(lock_dir: &Path, key: &Path) -> Result<Option<LibraryLock>> {
+    fs::create_dir_all(lock_dir).with_context(|| format!("create {}", lock_dir.display()))?;
+    let name = format!("{:016x}.lock", fnv1a(key.as_os_str().as_encoded_bytes()));
+    let path = lock_dir.join(name);
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Ok(None),
+        Err(fs::TryLockError::Error(err)) => return Err(err).with_context(|| format!("lock {}", path.display())),
+    }
+    // For whoever looks at the folder: what this lock is about.
+    file.set_len(0)?;
+    file.write_all(key.display().to_string().as_bytes())?;
+    Ok(Some(LibraryLock { _files: vec![file] }))
 }
 
 /// Copies a file, creating missing parent directories of the destination.

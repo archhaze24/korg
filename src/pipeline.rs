@@ -136,6 +136,18 @@ impl<'a> Pipeline<'a> {
             let folders: &[&Path] = if steps.uses_dest() { &[&source, &dest] } else { &[&source] };
             Some(lock_libraries(&self.journal.with_file_name("locks"), folders)?)
         };
+        // The rename journal is shared by all libraries: a gain run on another library could
+        // otherwise restore this run's renamed albums in the middle of its scan.
+        let _journal_lock = if steps.gain && !opts.dry_run {
+            match gain::lock_journal(&self.journal)? {
+                Some(lock) => Some(lock),
+                None => bail!(
+                    "Another korg is running its ReplayGain step, and two cannot run at once. Nothing was changed; run this again when it has finished"
+                ),
+            }
+        } else {
+            None
+        };
         if self.journal.exists() {
             bail!("Pending filename restoration ({}): run `korg restore-names` first", self.journal.display());
         }

@@ -186,6 +186,11 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Command::RestoreNames => {
             let journal = gain::journal_path();
+            let Some(_lock) = gain::lock_journal(&journal)? else {
+                anyhow::bail!(
+                    "A korg run is still in its ReplayGain step and restores the names itself when it ends: nothing to do"
+                );
+            };
             if journal.exists() {
                 gain::restore_names(&journal)?;
                 ui.ok("Original names restored.");

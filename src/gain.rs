@@ -21,6 +21,13 @@ pub fn journal_path() -> PathBuf {
     crate::fsutil::state_file("renames.json")
 }
 
+/// The journal is one file for all libraries, so only one korg may shorten names, restore
+/// them, or tell the user to restore them at a time. `None` when another korg holds it:
+/// that run restores its own renames when it ends.
+pub fn lock_journal(journal: &Path) -> Result<Option<crate::fsutil::LibraryLock>> {
+    crate::fsutil::try_lock(&journal.with_file_name("locks"), journal)
+}
+
 type Operations = Vec<[String; 2]>;
 
 fn save(journal: &Path, operations: &Operations) -> Result<()> {
@@ -202,6 +209,16 @@ mod tests {
         assert!(!src.join("a.flac").exists());
         restore_names(&journal).unwrap();
         assert!(src.join("a.flac").exists() && dst.join("a.flac").exists());
+    }
+
+    #[test]
+    fn only_one_korg_holds_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("korg").join("renames.json");
+        let held = lock_journal(&journal).unwrap().expect("free");
+        assert!(lock_journal(&journal).unwrap().is_none());
+        drop(held);
+        assert!(lock_journal(&journal).unwrap().is_some());
     }
 
     #[test]

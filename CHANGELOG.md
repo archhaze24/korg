@@ -16,6 +16,7 @@ tag as the GitHub release notes.
 
 ### Changed
 
+- Lyrics of tracks with several credited artists are found: the first credited artist is enough to match ("A feat. B" matches "A" or "A/B"), and LRCLIB is searched for it when the full credit finds nothing.
 - The gain step scans only folders where some track has no ReplayGain tags yet (`rsgain -S`), so a run after adding one album no longer rewrites the tags of the whole library. `--rescan-gain` scans everything again.
 - A track LRCLIB had no synced lyrics for is looked up again only after 7 days, so repeated runs no longer query LRCLIB for every such track. Change the wait with `--lyrics-retry-days N` (`0` looks every track up).
 - A folder with several cover candidates uses `cover.*` and leaves the others alone instead of failing, so a `folder.jpg` from Windows Media Player no longer blocks the album.
@@ -23,6 +24,7 @@ tag as the GitHub release notes.
 
 ### Fixed
 
+- Albums with paths too long for rsgain are renamed to short names during the gain step and back afterwards, and all libraries share the record of those renames. Two runs on different libraries could therefore rename each other's albums back in the middle of a scan. Now a second run with the gain step stops at once, without changing anything, while another one is in it, and `korg restore-names` and `korg doctor` leave a running gain step alone.
 - An album that was not finished (Ctrl+C, a crash or a failed track) is no longer skipped by the next run because its destination folder exists. Its folder holds a `.korg-incomplete` file until every track is there, and the next run encodes only the missing tracks. Albums left unfinished by earlier versions have no such file: `korg check --fix` finds and marks them.
 - Tracks stopped by Ctrl+C are no longer reported as encode errors.
 - Ctrl+C while rsgain scans the source no longer goes on to scan the destination, and is not reported as an error.

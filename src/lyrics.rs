@@ -1,8 +1,9 @@
 //! Step 2: synchronized lyrics from LRCLIB, stored as `.lrc` sidecars.
 //!
 //! Only lyrics with timestamps are kept. A record counts as a match when title and artist
-//! agree (ignoring case, punctuation and Unicode variants) and its duration is within two
-//! seconds of the file. The album is only a tie-breaker, so a single released on a
+//! agree (ignoring case, punctuation and Unicode variants; for the artist the first credited
+//! name is enough, so "A feat. B" matches "A") and its duration is within two seconds of the
+//! file. The album is only a tie-breaker, so a single released on a
 //! compilation still finds its lyrics.
 
 use std::collections::BTreeMap;
@@ -158,7 +159,7 @@ fn matches(item: &Value, track: &TrackInfo, require_album: bool) -> bool {
     }
     let synced = field(item, "syncedLyrics");
     normalize(field(item, "trackName")) == normalize(&track.title)
-        && normalize(field(item, "artistName")) == normalize(&track.artist)
+        && same_artist(field(item, "artistName"), &track.artist)
         && (!require_album || normalize(field(item, "albumName")) == normalize(&track.album))
         && (duration - track.length).abs() <= MAX_DURATION_DIFF
         && has_timestamps(synced)
@@ -170,8 +171,39 @@ fn find_record(track: &TrackInfo, api: &dyn LyricsApi) -> Result<Option<String>>
     if let Some(record) = exact.filter(|r| matches(r, track, true)) {
         return Ok(Some(field(&record, "syncedLyrics").to_string()));
     }
-    let records = api.search(track)?;
-    let candidates: Vec<&Value> = match &records {
+    if let Some(found) = best_of(&api.search(track)?, track) {
+        return Ok(Some(found));
+    }
+    // LRCLIB often lists only the main artist of "A feat. B": search for that one too.
+    let primary = primary_artist(&track.artist);
+    if primary.len() < track.artist.len() {
+        let narrowed = TrackInfo { artist: primary.to_string(), ..track.clone() };
+        return Ok(best_of(&api.search(&narrowed)?, track));
+    }
+    Ok(None)
+}
+
+/// Separators between credited artists, compared in ASCII lower case.
+const ARTIST_SEPARATORS: [&str; 11] =
+    [" feat. ", " feat ", " ft. ", " ft ", " featuring ", " with ", " & ", ", ", " x ", "/", "; "];
+
+/// The first credited artist: "A feat. B", "A & B" and "A, B" all give "A".
+fn primary_artist(artist: &str) -> &str {
+    // ASCII lower case keeps byte offsets, so they are valid in `artist` too.
+    let lower = artist.to_ascii_lowercase();
+    let end = ARTIST_SEPARATORS.iter().filter_map(|sep| lower.find(sep)).min().unwrap_or(artist.len());
+    let primary = artist[..end].trim();
+    if primary.is_empty() { artist } else { primary }
+}
+
+/// Same artist: the whole credit matches, or at least the first credited artist does.
+fn same_artist(record: &str, track: &str) -> bool {
+    normalize(record) == normalize(track) || normalize(primary_artist(record)) == normalize(primary_artist(track))
+}
+
+/// The best matching record of a search answer.
+fn best_of(records: &Option<Value>, track: &TrackInfo) -> Option<String> {
+    let candidates: Vec<&Value> = match records {
         Some(Value::Array(items)) => items.iter().filter(|item| matches(item, track, false)).collect(),
         _ => Vec::new(),
     };
@@ -187,7 +219,7 @@ fn find_record(track: &TrackInfo, api: &dyn LyricsApi) -> Result<Option<String>>
         let (db, ab) = key(b);
         da.total_cmp(&db).then(aa.cmp(&ab))
     });
-    Ok(best.map(|item| field(item, "syncedLyrics").to_string()))
+    best.map(|item| field(item, "syncedLyrics").to_string())
 }
 
 /// Looks up lyrics for one track and writes the `.lrc` sidecar next to it. Tracks `misses`
@@ -401,6 +433,51 @@ mod tests {
         assert!(!later.entries.contains_key(&MissCache::key(&info("Album"))));
         later.save(&file).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap().trim(), "{}");
+    }
+
+    #[test]
+    fn primary_artist_is_the_first_credit() {
+        assert_eq!(primary_artist("Artist feat. Guest"), "Artist");
+        assert_eq!(primary_artist("Artist FT. Guest"), "Artist");
+        assert_eq!(primary_artist("Ä & Ö"), "Ä");
+        assert_eq!(primary_artist("Tyler, The Creator"), "Tyler");
+        assert_eq!(primary_artist("Solo"), "Solo");
+        assert_eq!(primary_artist("THE KID LAROI/JUSTIN BIEBER"), "THE KID LAROI");
+        assert!(same_artist("AC/DC", "AC/DC"));
+        assert_eq!(primary_artist(", odd"), ", odd");
+        assert!(same_artist("Artist", "Artist feat. Guest"));
+        assert!(same_artist("ARTIST & Other", "Artist feat. Guest"));
+        assert!(!same_artist("Other", "Artist feat. Guest"));
+    }
+
+    /// Answers a search only for the artist it knows.
+    struct ByArtist(&'static str, Value, Mutex<Vec<String>>);
+
+    impl LyricsApi for ByArtist {
+        fn get(&self, _: &TrackInfo) -> Result<Option<Value>> {
+            Ok(None)
+        }
+        fn search(&self, track: &TrackInfo) -> Result<Option<Value>> {
+            self.2.lock().unwrap().push(track.artist.clone());
+            Ok(Some(if track.artist == self.0 { self.1.clone() } else { json!([]) }))
+        }
+    }
+
+    #[test]
+    fn featured_artists_fall_back_to_the_main_artist() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Song.flac");
+        let mut track = info("Album");
+        track.artist = "Artist feat. Guest".into();
+        let api = ByArtist("Artist", json!([record(json!({}))]), Mutex::new(Vec::new()));
+        assert_eq!(run(&path, track.clone(), &api).unwrap().status, Status::Downloaded);
+        assert_eq!(api.2.lock().unwrap().as_slice(), ["Artist feat. Guest", "Artist"]);
+
+        // A single artist is searched once.
+        std::fs::remove_file(path.with_extension("lrc")).unwrap();
+        let api = ByArtist("Nobody", json!([]), Mutex::new(Vec::new()));
+        assert_eq!(run(&path, info("Album"), &api).unwrap().status, Status::NotFound);
+        assert_eq!(api.2.lock().unwrap().len(), 1);
     }
 
     #[test]

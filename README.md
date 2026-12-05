@@ -69,7 +69,8 @@ and the others (such as a `folder.jpg` left by Windows Media Player) stay as the
 folder is reported and skipped.
 
 **lyrics.** For each FLAC/MP3, LRCLIB is asked by title, artist, album and duration, then by title and artist only.
-A match needs the same title and artist (ignoring case and punctuation) and a duration within 2 s; the closest
+A match needs the same title and artist (ignoring case and punctuation; the first credited artist is enough, so
+"A feat. B" matches "A") and a duration within 2 s; the closest
 duration wins, the album only breaks ties. Only lyrics with timestamps are saved. An existing `.lrc` with
 timestamps is kept, one without is deleted and searched again. To replace lyrics, delete the `.lrc`. A track LRCLIB
 had nothing for is looked up again after 7 days (`--lyrics-retry-days N`, `0` for every run), so repeated runs

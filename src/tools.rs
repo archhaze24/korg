@@ -80,11 +80,13 @@ pub fn doctor(ui: &Ui, opusenc: Option<&Path>, rsgain: Option<&Path>) -> bool {
         }
     }
     let journal = gain::journal_path();
-    if journal.exists() {
+    if !journal.exists() {
+        ui.ok("no pending renames");
+    } else if matches!(gain::lock_journal(&journal), Ok(None)) {
+        ui.info("a korg run is in its ReplayGain step; it restores its renamed albums when it ends");
+    } else {
         healthy = false;
         ui.warn(format!("pending rename journal {}: run `korg restore-names`", journal.display()));
-    } else {
-        ui.ok("no pending renames");
     }
     healthy
 }

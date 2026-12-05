@@ -196,8 +196,11 @@ impl<'a> Pipeline<'a> {
             }
         }
         self.ui.plain("");
-        let mut summary =
-            format!("Done: encoded={}, copied_mp3={}, errors={}", counts.encoded, counts.copied_mp3, errors.len());
+        let mut summary = String::from("Done: ");
+        if opts.steps.encode {
+            summary.push_str(&format!("encoded={}, copied_mp3={}, ", counts.encoded, counts.copied_mp3));
+        }
+        summary.push_str(&format!("errors={}", errors.len()));
         if counts.skipped_albums > 0 {
             summary.push_str(&format!(", albums skipped={}", counts.skipped_albums));
         }
@@ -234,7 +237,9 @@ impl<'a> Pipeline<'a> {
                 }
             };
             if found.len() > 1 {
-                self.fail("Cover", folder, format!("Multiple cover candidates; choose one: {}", folder.display()));
+                let names: Vec<String> =
+                    found.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).collect();
+                self.fail("Cover", folder, format!("several cover candidates, keep one: {}", names.join(", ")));
                 continue;
             }
             let Some(path) = found.first() else { continue };
@@ -330,23 +335,35 @@ impl<'a> Pipeline<'a> {
         let mut todo = Vec::new();
         for (album, members) in albums {
             let relative = album.strip_prefix(source).unwrap_or(album).to_path_buf();
-            if destination_exists(source, dest, album) {
+            let state = album_state(source, dest, album);
+            if state == AlbumState::Done {
                 counts.skipped_albums += 1;
                 self.ui.detail(format!("skip {} (destination folder exists)", rel_or_root(&relative)));
-            } else {
-                todo.push((relative, members));
+                continue;
             }
+            // Tracks an earlier, unfinished run already put in place are kept.
+            let size = members.len();
+            let pending: Vec<&PathBuf> =
+                members.into_iter().filter(|track| !target_for(source, dest, track).exists()).collect();
+            if state == AlbumState::Incomplete {
+                let verb = if opts.dry_run { "would resume" } else { "resume" };
+                self.ui.info(format!(
+                    "{verb} {} ({} of {size} tracks left from an unfinished run)",
+                    rel_or_root(&relative),
+                    pending.len()
+                ));
+            } else if opts.dry_run {
+                self.ui.info(format!("would encode {} ({size} tracks)", rel_or_root(&relative)));
+            }
+            todo.push((relative, size, pending));
         }
         if counts.skipped_albums > 0 {
             self.ui.info(format!("{} albums skipped: destination folder exists", counts.skipped_albums));
         }
-        let total: usize = todo.iter().map(|(_, members)| members.len()).sum();
         if opts.dry_run {
-            for (relative, members) in &todo {
-                self.ui.info(format!("would encode {} ({} tracks)", rel_or_root(relative), members.len()));
-            }
             return affected;
         }
+        let total: usize = todo.iter().map(|(_, _, pending)| pending.len()).sum();
         let Some(encoder) = encoder else { return affected };
         let pool = match rayon::ThreadPoolBuilder::new().num_threads(opts.jobs).build() {
             Ok(pool) => pool,
@@ -356,17 +373,32 @@ impl<'a> Pipeline<'a> {
             }
         };
         let bar = self.ui.bar(total as u64, "encode");
-        for (relative, members) in todo {
+        for (relative, size, pending) in todo {
             if self.cancelled() {
                 break;
             }
-            bar.set_message(rel_or_root(&relative));
-            let flacs: Vec<&PathBuf> = members.iter().copied().filter(|t| !is_mp3(t)).collect();
-            for track in members.iter().copied().filter(|t| is_mp3(t)) {
-                let target = dest.join(track.strip_prefix(source).unwrap_or(track));
+            let label = rel_or_root(&relative);
+            bar.set_message(label.clone());
+            let marker = dest.join(&relative).join(INCOMPLETE_MARKER);
+            if let Err(err) = atomic_write(&marker, MARKER_TEXT.as_bytes()) {
+                self.fail("Encode", &marker, format!("{err:#}"));
+                bar.inc(pending.len() as u64);
+                continue;
+            }
+            let mut complete = true;
+            let flacs: Vec<&PathBuf> = pending.iter().copied().filter(|t| !is_mp3(t)).collect();
+            for track in pending.iter().copied().filter(|t| is_mp3(t)) {
+                if self.cancelled() {
+                    complete = false;
+                    break;
+                }
+                let target = target_for(source, dest, track);
                 match fs::read(track).map_err(anyhow::Error::from).and_then(|data| atomic_write(&target, &data)) {
                     Ok(()) => counts.copied_mp3 += 1,
-                    Err(err) => self.fail("Copy MP3", track, format!("{err:#}")),
+                    Err(err) => {
+                        complete = false;
+                        self.fail("Copy MP3", track, format!("{err:#}"));
+                    }
                 }
                 bar.inc(1);
             }
@@ -377,7 +409,7 @@ impl<'a> Pipeline<'a> {
                         if self.cancelled() {
                             return None;
                         }
-                        let target = dest.join(track.strip_prefix(source).unwrap_or(track)).with_extension("opus");
+                        let target = target_for(source, dest, track);
                         let result = encoder.encode(track, &target);
                         bar.inc(1);
                         Some(result)
@@ -396,11 +428,23 @@ impl<'a> Pipeline<'a> {
                             self.ui.warn(warning);
                         }
                     }
-                    Some(Err(err)) => self.fail("Encode", track, format!("{err:#}")),
-                    None => {}
+                    // Ctrl+C reaches opusenc too: tracks it killed are unfinished, not broken.
+                    Some(Err(_)) if self.cancelled() => complete = false,
+                    Some(Err(err)) => {
+                        complete = false;
+                        self.fail("Encode", track, format!("{err:#}"));
+                    }
+                    None => complete = false,
                 }
             }
-            self.ui.ok(format!("{} ({} tracks)", rel_or_root(&relative), members.len()));
+            if complete {
+                match fs::remove_file(&marker) {
+                    Ok(()) => self.ui.ok(format!("{label} ({size} tracks)")),
+                    Err(err) => self.fail("Encode", &marker, err),
+                }
+            } else if !self.cancelled() {
+                self.ui.warn(format!("{label}: unfinished, the next run retries the missing tracks"));
+            }
         }
         bar.finish_and_clear();
         self.ui.info(format!("encoded {}, copied {} MP3", counts.encoded, counts.copied_mp3));
@@ -463,11 +507,16 @@ impl<'a> Pipeline<'a> {
                 return;
             }
         }
-        // Both scans always run, even when the first fails.
+        // Both scans always run, even when the first fails, but Ctrl+C stops them.
         for (args, root) in commands.iter().zip([source, dest]) {
+            if self.cancelled() {
+                break;
+            }
             self.ui.info(format!("rsgain {}", args.join(" ")));
             match self.ui.suspend(|| gain::run_rsgain(rsgain, args)) {
                 Ok(()) => self.ui.ok(format!("ReplayGain done: {}", root.display())),
+                // Ctrl+C reaches rsgain too: a scan it stopped is not a failure.
+                Err(_) if self.cancelled() => {}
                 Err(err) => self.fail("ReplayGain", root, format!("{err:#}")),
             }
         }
@@ -491,6 +540,39 @@ fn lrc_state(track: &Path) -> LrcState {
     }
 }
 
+/// Written into a destination album before its first track and removed once every track is
+/// in place. An album interrupted by Ctrl+C, a crash or a failed track keeps it, so the next
+/// run finishes that album instead of skipping it.
+pub const INCOMPLETE_MARKER: &str = ".korg-incomplete";
+const MARKER_TEXT: &str = "This album was not fully encoded. The next `korg run` or `korg encode` finishes it.\n";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AlbumState {
+    /// Not encoded yet.
+    New,
+    /// Started by an earlier run that did not finish it.
+    Incomplete,
+    /// Already in the destination: skipped.
+    Done,
+}
+
+fn album_state(source: &Path, dest: &Path, album: &Path) -> AlbumState {
+    let target = dest.join(album.strip_prefix(source).unwrap_or(album));
+    if target.join(INCOMPLETE_MARKER).is_file() {
+        AlbumState::Incomplete
+    } else if destination_exists(source, dest, album) {
+        AlbumState::Done
+    } else {
+        AlbumState::New
+    }
+}
+
+/// Where a source track ends up: FLAC becomes `.opus`, MP3 keeps its name.
+fn target_for(source: &Path, dest: &Path, track: &Path) -> PathBuf {
+    let target = dest.join(track.strip_prefix(source).unwrap_or(track));
+    if is_mp3(track) { target } else { target.with_extension("opus") }
+}
+
 /// An album is skipped when its destination folder already exists. Tracks that sit directly in
 /// the source root share the destination root, which always exists, so for them the
 /// presence of encoded audio there is the signal instead.
@@ -507,9 +589,14 @@ fn destination_exists(source: &Path, dest: &Path, album: &Path) -> bool {
     })
 }
 
+/// Every file below `root`, sorted, without hidden files and folders: those are never music
+/// but can look like it (macOS `._01.flac` resource forks, old versions in Syncthing's
+/// `.stversions`), and they include korg's own temporary files.
 pub fn list_files(root: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
-    for entry in WalkDir::new(root).sort_by_file_name() {
+    let visible =
+        |entry: &walkdir::DirEntry| entry.depth() == 0 || !entry.file_name().to_string_lossy().starts_with('.');
+    for entry in WalkDir::new(root).sort_by_file_name().into_iter().filter_entry(visible) {
         let entry = entry?;
         if entry.file_type().is_file() {
             files.push(entry.into_path());
@@ -570,5 +657,41 @@ mod tests {
         assert!(!destination_exists(&source, &dest, &source.join("album")));
         fs::create_dir_all(dest.join("album")).unwrap();
         assert!(destination_exists(&source, &dest, &source.join("album")));
+    }
+
+    #[test]
+    fn unfinished_albums_are_not_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (source, dest) = (dir.path().join("src"), dir.path().join("dst"));
+        let album = source.join("album");
+        fs::create_dir_all(dest.join("album")).unwrap();
+        assert_eq!(album_state(&source, &dest, &album), AlbumState::Done);
+        fs::write(dest.join("album").join(INCOMPLETE_MARKER), "").unwrap();
+        assert_eq!(album_state(&source, &dest, &album), AlbumState::Incomplete);
+        assert_eq!(album_state(&source, &dest, &source.join("other")), AlbumState::New);
+        // Root-level tracks: the marker wins over encoded audio already in the destination root.
+        fs::write(dest.join("a.opus"), "x").unwrap();
+        assert_eq!(album_state(&source, &dest, &source), AlbumState::Done);
+        fs::write(dest.join(INCOMPLETE_MARKER), "").unwrap();
+        assert_eq!(album_state(&source, &dest, &source), AlbumState::Incomplete);
+    }
+
+    #[test]
+    fn hidden_files_and_folders_are_not_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(".library");
+        for path in ["a/01.flac", "a/._01.flac", ".stversions/a/01~20261201-101010.flac", "a/.korg-x/o.opus"] {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "x").unwrap();
+        }
+        assert_eq!(list_files(&root).unwrap(), vec![root.join("a/01.flac")]);
+    }
+
+    #[test]
+    fn targets_keep_mp3_and_rename_flac() {
+        let (source, dest) = (Path::new("/s"), Path::new("/d"));
+        assert_eq!(target_for(source, dest, Path::new("/s/a/01.FLAC")), Path::new("/d/a/01.opus"));
+        assert_eq!(target_for(source, dest, Path::new("/s/a/02.mp3")), Path::new("/d/a/02.mp3"));
     }
 }

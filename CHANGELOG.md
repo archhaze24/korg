@@ -7,6 +7,14 @@ tag as the GitHub release notes.
 
 ## [Unreleased]
 
+### Fixed
+
+- An album that was not finished (Ctrl+C, a crash or a failed track) is no longer skipped by the next run because its destination folder exists. Its folder holds a `.korg-incomplete` file until every track is there, and the next run encodes only the missing tracks. Albums left unfinished by earlier versions have no such file: delete their destination folders by hand.
+- Tracks stopped by Ctrl+C are no longer reported as encode errors.
+- Ctrl+C while rsgain scans the source no longer goes on to scan the destination, and is not reported as an error.
+- Hidden files and folders are ignored. Before, macOS `._*.flac` files and old versions in Syncthing's `.stversions` were treated as tracks.
+- `korg covers`, `korg lyrics` and `korg gain` no longer print encode counters in the summary, and a folder with several cover candidates now names them.
+
 ## [0.2.0] - 2026-11-15
 
 ### Changed

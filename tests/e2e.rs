@@ -171,11 +171,13 @@ impl Fixture {
     }
 
     /// Relative path -> file content, for every file below `root`.
+    /// Hidden files included, so leftover temporary files show up too.
     fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-        korg::pipeline::list_files(root)
-            .unwrap()
+        walkdir::WalkDir::new(root)
             .into_iter()
-            .map(|p| (p.strip_prefix(root).unwrap().to_path_buf(), fs::read(&p).unwrap()))
+            .map(Result::unwrap)
+            .filter(|e| e.file_type().is_file())
+            .map(|e| (e.path().strip_prefix(root).unwrap().to_path_buf(), fs::read(e.path()).unwrap()))
             .collect()
     }
 }
@@ -298,6 +300,43 @@ fn dry_run_changes_nothing() {
     assert_eq!(before, Fixture::snapshot(&fx.source));
     assert!(!fx.dest.exists());
     assert!(text.contains("would encode"), "{text}");
+}
+
+/// A track that fails leaves its album unfinished; the next run encodes only what is missing
+/// instead of skipping the album because its folder exists.
+#[cfg(unix)]
+#[test]
+fn failed_album_is_resumed_by_the_next_run() {
+    use std::os::unix::fs::PermissionsExt;
+    if !tools_available() {
+        return;
+    }
+    let fx = Fixture::new();
+    let wrapper = fx.root.path().join("opusenc-broken.sh");
+    let real = which::which("opusenc").unwrap();
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in *'2001 - Test Album'*) echo 'Invalid FLAC stream' >&2; exit 1;; esac\nexec '{}' \"$@\"\n",
+            real.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = fx.korg(&["encode", "--opusenc", wrapper.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stderr));
+    let album = fx.dest.join("Test Artist/2001 - Test Album");
+    assert!(album.join(korg::pipeline::INCOMPLETE_MARKER).is_file());
+    assert!(album.join("02. Second.mp3").is_file() && !album.join("01. First.opus").exists());
+    let mp3_before = fs::metadata(album.join("02. Second.mp3")).unwrap().modified().unwrap();
+
+    let text = fx.korg_ok(&["encode"]);
+    assert!(text.contains("resume Test Artist/2001 - Test Album (1 of 2 tracks left"), "{text}");
+    assert!(text.contains("2 albums skipped"), "{text}");
+    assert!(album.join("01. First.opus").is_file());
+    assert!(!album.join(korg::pipeline::INCOMPLETE_MARKER).exists());
+    assert_eq!(fs::metadata(album.join("02. Second.mp3")).unwrap().modified().unwrap(), mp3_before);
+    assert!(!fx.dest.join("korg-report.json").exists());
 }
 
 /// A wrapper that pretends the path is too long for the first attempt, to exercise the

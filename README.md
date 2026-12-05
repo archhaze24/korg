@@ -55,7 +55,8 @@ korg restore-names                               # undo renames after a crash
 Source and destination can also come from `KORG_SOURCE` and `KORG_DEST`. `-j` sets parallel encodes per album
 (default: CPU cores minus 2), `-v` prints every checked file.
 
-Don't run two instances on the same folders, and don't edit the source in Picard meanwhile.
+Don't run two instances on the same folders, and don't edit the source in Picard meanwhile. Hidden files and folders
+(names starting with a dot, such as macOS `._*` files or Syncthing's `.stversions`) are ignored.
 
 ## What the steps do
 
@@ -70,16 +71,18 @@ timestamps is kept, one without is deleted and searched again. To search again, 
 
 **encode.** Albums run one after another, tracks inside an album in parallel. Tags and artwork are kept; ReplayGain
 and encoder tags are dropped, and the FLAC is never modified. A duration that differs by more than 0.1 s is an
-error (`--allow-duration-mismatch` makes it a warning). An album is skipped if its folder already exists in the
-destination, nothing else is checked: delete the folder to redo it. Covers, `.lrc` and `booklet.pdf` are copied for
-every album, skipped ones too.
+error (`--allow-duration-mismatch` makes it a warning). The destination mirrors the source folder layout. An album
+is skipped if its folder already exists in the destination, nothing else is checked: delete the folder to redo it.
+The exception is an album that was not finished (Ctrl+C, a crash or a failed track): its folder holds a
+`.korg-incomplete` file, the next run encodes only its missing tracks, and `--dry-run` lists such albums. Covers,
+`.lrc` and `booklet.pdf` are copied for every album, skipped ones too; other files are not copied.
 
-**gain.** `rsgain easy -m MAX <source>`, then `rsgain easy -m MAX -p opus <dest>`. Both always run.
+**gain.** `rsgain easy -m MAX <source>`, then `rsgain easy -m MAX -p opus <dest>`. The second runs even if the first fails.
 
 ## Long paths
 
 If `opusenc` says a path was not found, the track is copied to a short temporary path and encoded there. Such
-albums are renamed to short names for the rsgain run and renamed back. The renames are journaled; Ctrl+C and
+albums are renamed to short names in both libraries for the rsgain run and renamed back. The renames are journaled; Ctrl+C and
 errors restore them. After a crash the next run refuses to start until `korg restore-names`.
 
 ## Exit codes

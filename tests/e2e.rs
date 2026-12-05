@@ -246,6 +246,16 @@ fn encode_strips_gain_tags_and_keeps_everything_else() {
     assert!(!fx.dest.join("korg-report.json").exists());
     // Without the covers step nothing renames the source cover, so it is copied under its own name.
     assert!(fx.dest.join("Test Artist/2001 - Test Album/Cover.JPG").is_file());
+
+    // Once the covers step has renamed it, the old spelling does not stay behind as a second cover.
+    fx.korg_ok(&["covers"]);
+    fx.korg_ok(&["encode"]);
+    let covers: Vec<_> = fs::read_dir(fx.dest.join("Test Artist/2001 - Test Album"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.eq_ignore_ascii_case("cover.jpg"))
+        .collect();
+    assert_eq!(covers.len(), 1, "{covers:?}");
 }
 
 #[test]

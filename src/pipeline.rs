@@ -559,6 +559,7 @@ impl<'a> Pipeline<'a> {
                 (found.changed.len(), "with new audio"),
                 (found.retagged.len(), "retagged"),
                 (found.extra.len(), "without a source track"),
+                (found.stale_lyrics.len(), ".lrc without a source .lrc"),
             ] {
                 if count > 0 {
                     parts.push(format!("{count} {what}"));
@@ -575,6 +576,9 @@ impl<'a> Pipeline<'a> {
             for path in &found.extra {
                 self.ui.detail(format!("no source track: {}", rel(dest, path)));
             }
+            for path in &found.stale_lyrics {
+                self.ui.detail(format!("no source .lrc: {}", rel(dest, path)));
+            }
             if !fix {
                 continue;
             }
@@ -582,7 +586,7 @@ impl<'a> Pipeline<'a> {
                 Ok(done) => {
                     marked += usize::from(done.marked);
                     self.ui.ok(format!(
-                        "{label}: tags updated on {}, {} extra removed{}",
+                        "{label}: tags updated on {}, {} extra files removed{}",
                         done.retagged,
                         done.removed,
                         if done.marked { ", marked for encoding" } else { "" }
@@ -766,6 +770,7 @@ impl<'a> Pipeline<'a> {
                 }
                 if !dry_run {
                     atomic_write(&target, &data)?;
+                    remove_case_duplicates(&target, asset)?;
                 }
                 Ok(true)
             })();
@@ -873,6 +878,29 @@ fn remove_leftovers(album: &Path) -> Result<()> {
         if entry.file_type()?.is_dir() {
             fs::remove_dir_all(entry.path())?;
         } else {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Deletes files next to `target` whose names differ from it only in letter case, such as a
+/// `Cover.JPG` copied before the covers step renamed the source to `cover.jpg`. On a
+/// case-insensitive file system those are the same file and stay, and so does a name that
+/// the source folder of `asset` has too.
+fn remove_case_duplicates(target: &Path, asset: &Path) -> Result<()> {
+    let (Some(folder), Some(name), Some(origin)) = (target.parent(), target.file_name(), asset.parent()) else {
+        return Ok(());
+    };
+    let lower = name.to_string_lossy().to_lowercase();
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        let other = entry.file_name();
+        if other != name
+            && other.to_string_lossy().to_lowercase() == lower
+            && !origin.join(&other).exists()
+            && !same_file::is_same_file(entry.path(), target).unwrap_or(true)
+        {
             fs::remove_file(entry.path())?;
         }
     }

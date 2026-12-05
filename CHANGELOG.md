@@ -10,7 +10,7 @@ tag as the GitHub release notes.
 ### Added
 
 - `korg fakes` finds FLACs made from MP3 or other lossy files (the spectrum ends in a sharp cliff, such as near 16 kHz for a 128 kbit/s MP3) and fake hi-res files (24-bit with only 16 bits used, or upsampled from 44.1 or 48 kHz). It only reports.
-- `korg check` compares encoded albums with the source: missing tracks, new tags, new audio, changed MP3s, tracks without a source and destination folders without a source album. `korg check --fix` copies tags without re-encoding, deletes tracks without a source, and marks albums so the next run encodes only their missing or changed tracks.
+- `korg check` compares encoded albums with the source: missing tracks, new tags, new audio, changed MP3s, tracks and `.lrc` files without a source, and destination folders without a source album. `korg check --fix` copies tags without re-encoding, deletes tracks and `.lrc` files without a source, and marks albums so the next run encodes only their missing or changed tracks.
 - `--bitrate KBPS` sets the Opus bitrate (default 160).
 - Artwork embedded in a FLAC is shrunk in the Opus file by the rules for `cover.jpg` (a side over 2000 px, or over 1.5 MiB when that saves 10%). Embedded PNG artwork always becomes a JPEG (transparency turns white); formats other than JPEG and PNG stay as they are.
 - A second korg started on the same source or destination stops with an error instead of racing the first one.
@@ -25,6 +25,7 @@ tag as the GitHub release notes.
 
 ### Fixed
 
+- A cover copied to the destination as `Cover.JPG` (by `korg encode` before `korg covers` renamed it) is deleted when the next run copies the new `cover.jpg`, instead of staying as a second cover.
 - A PNG saved as `cover.jpg` (or under another cover name) is converted to a real JPEG instead of failing on every run.
 - Covers keep their color profile when cleaned or resized, so a cover in Display P3 or Adobe RGB is no longer shown with the wrong colors.
 - Without network, or with LRCLIB down, the lyrics step no longer spends several seconds of retries on every track (hours on a large library). After 5 failed lookups in a row it skips the remaining tracks with one error; the next run looks them up.

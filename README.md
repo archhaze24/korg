@@ -102,10 +102,11 @@ they are copied on every run). After retagging or replacing tracks, run `korg ch
 `korg check` only reports, and changes nothing. It reads the tags of every track in both libraries and lists tracks
 missing in the destination, destination tracks without a source track ("extra"; a track renamed in Picard shows
 up as one missing and one extra), FLACs with new audio (the duration differs by more than 0.1 s from the Opus
-file; a new rip of the same length is not noticed, delete its Opus file) or new tags, and MP3s changed since they
-were copied. `korg check --fix` copies new tags into the Opus files without re-encoding (their ReplayGain stays
-valid), deletes the extra tracks, and marks albums with missing tracks or new audio as unfinished (the
-`.korg-incomplete` file from **encode**), so the next `korg run` encodes just those tracks. A renamed album folder
+file; a new rip of the same length is not noticed, delete its Opus file) or new tags, MP3s changed since they
+were copied, and `.lrc` files whose source `.lrc` is gone. `korg check --fix` copies new tags into the Opus files
+without re-encoding (their ReplayGain stays valid), deletes the extra tracks and such `.lrc` files, and marks
+albums with missing tracks or new audio as unfinished (the `.korg-incomplete` file from **encode**), so the next
+`korg run` encodes just those tracks. A renamed album folder
 is a new album to korg: it is encoded again, and `korg check` reports the old destination folder as having no
 source album. Delete such folders by hand; korg never does.
 

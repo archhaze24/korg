@@ -34,11 +34,18 @@ pub struct AlbumCheck {
     pub changed: Vec<PathBuf>,
     /// Destination tracks without a source track.
     pub extra: Vec<PathBuf>,
+    /// Destination `.lrc` files whose source `.lrc` is gone (deleted, or dropped by korg for
+    /// having no timestamps).
+    pub stale_lyrics: Vec<PathBuf>,
 }
 
 impl AlbumCheck {
     pub fn is_clean(&self) -> bool {
-        self.missing.is_empty() && self.retagged.is_empty() && self.changed.is_empty() && self.extra.is_empty()
+        self.missing.is_empty()
+            && self.retagged.is_empty()
+            && self.changed.is_empty()
+            && self.extra.is_empty()
+            && self.stale_lyrics.is_empty()
     }
 
     /// Needs encoding again, which the next encode run does once the album is marked.
@@ -72,12 +79,16 @@ pub fn check_album(source: &Path, dest: &Path, relative: &Path, tracks: &[&PathB
     }
     let folder = dest.join(relative);
     for entry in fs::read_dir(&folder).with_context(|| format!("read {}", folder.display()))? {
-        let path = entry?.path();
+        let entry = entry?;
+        let path = entry.path();
         if is_encoded_audio(&path) && !targets.contains(&path) {
             found.extra.push(path);
+        } else if is_lyrics(&path) && !source.join(relative).join(entry.file_name()).is_file() {
+            found.stale_lyrics.push(path);
         }
     }
     found.extra.sort();
+    found.stale_lyrics.sort();
     Ok(found)
 }
 
@@ -91,6 +102,11 @@ fn modified(path: &Path) -> Result<std::time::SystemTime> {
 fn is_encoded_audio(path: &Path) -> bool {
     let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
     !name.starts_with('.') && (name.ends_with(".opus") || name.ends_with(".mp3")) && path.is_file()
+}
+
+fn is_lyrics(path: &Path) -> bool {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    !name.starts_with('.') && name.ends_with(".lrc") && path.is_file()
 }
 
 /// Destination folders holding encoded audio for which the source has no album.
@@ -162,6 +178,13 @@ pub fn fix(source: &Path, dest: &Path, album: &AlbumCheck) -> Result<Fixed> {
         }
         done.removed += 1;
     }
+    for lrc in &album.stale_lyrics {
+        // An extra track's sidecar may already be gone with it.
+        if lrc.is_file() {
+            fs::remove_file(lrc).with_context(|| format!("delete {}", lrc.display()))?;
+            done.removed += 1;
+        }
+    }
     Ok(done)
 }
 
@@ -205,6 +228,27 @@ mod tests {
         assert!(dest.join("a").join(INCOMPLETE_MARKER).is_file());
         assert!(!dest.join("a/02 Old name.mp3").exists() && !dest.join("a/02 Old name.lrc").exists());
         assert!(dest.join("a/cover.jpg").exists());
+    }
+
+    #[test]
+    fn lyrics_gone_from_the_source_are_found_and_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (source, dest) = (dir.path().join("src"), dir.path().join("dst"));
+        fs::create_dir_all(source.join("a")).unwrap();
+        fs::create_dir_all(dest.join("a")).unwrap();
+        let (one, two) = (source.join("a/01.mp3"), source.join("a/02.mp3"));
+        for track in [&one, &two] {
+            fs::write(track, "x").unwrap();
+            fs::write(dest.join("a").join(track.file_name().unwrap()), "x").unwrap();
+        }
+        fs::write(source.join("a/01.lrc"), "[00:01.00] kept").unwrap();
+        fs::write(dest.join("a/01.lrc"), "[00:01.00] kept").unwrap();
+        fs::write(dest.join("a/02.lrc"), "plain text the source dropped").unwrap();
+        let found = check_album(&source, &dest, Path::new("a"), &[&one, &two]).unwrap();
+        assert_eq!(found.stale_lyrics, [dest.join("a/02.lrc")]);
+        assert!(!found.is_clean() && !found.needs_encode());
+        assert_eq!(fix(&source, &dest, &found).unwrap(), Fixed { retagged: 0, removed: 1, marked: false });
+        assert!(!dest.join("a/02.lrc").exists() && dest.join("a/01.lrc").exists());
     }
 
     #[test]

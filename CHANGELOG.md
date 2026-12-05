@@ -12,7 +12,7 @@ tag as the GitHub release notes.
 - `korg fakes` finds FLACs made from MP3 or other lossy files (the spectrum ends in a sharp cliff, such as near 16 kHz for a 128 kbit/s MP3) and fake hi-res files (24-bit with only 16 bits used, or upsampled from 44.1 or 48 kHz). It only reports.
 - `korg check` compares encoded albums with the source: missing tracks, new tags, new audio, changed MP3s, tracks without a source and destination folders without a source album. `korg check --fix` copies tags without re-encoding, deletes tracks without a source, and marks albums so the next run encodes only their missing or changed tracks.
 - `--bitrate KBPS` sets the Opus bitrate (default 160).
-- Artwork embedded in a FLAC is shrunk in the Opus file by the rules for `cover.jpg` (a side over 2000 px, or over 1.5 MiB when that saves 10%). A shrunk picture is stored as a JPEG; PNGs with transparency and formats other than JPEG and PNG stay as they are.
+- Artwork embedded in a FLAC is shrunk in the Opus file by the rules for `cover.jpg` (a side over 2000 px, or over 1.5 MiB when that saves 10%). Embedded PNG artwork always becomes a JPEG (transparency turns white); formats other than JPEG and PNG stay as they are.
 - A second korg started on the same source or destination stops with an error instead of racing the first one.
 
 ### Changed

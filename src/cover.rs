@@ -117,29 +117,38 @@ pub fn process_cover(path: &Path, dry_run: bool) -> Result<CoverOutcome> {
     Ok(CoverOutcome { target, before: raw.len(), after: cleaned.len(), changed })
 }
 
-/// Shrinks artwork embedded in a track by the rules for `cover.jpg`: a picture with a side
-/// over 2000 px is resized, one over 1.5 MiB is re-encoded when that saves 10% or more, and
-/// the result is always a JPEG. Returns `None` when the picture should stay as it is: a
-/// format other than JPEG or PNG, or a PNG with transparency, which JPEG cannot keep.
+/// Brings artwork embedded in a track to the rules for `cover.jpg`. A JPEG with a side over
+/// 2000 px is resized, one over 1.5 MiB is re-encoded when that saves 10% or more. A PNG is
+/// always turned into a JPEG (resized the same way), with any transparency on white. Returns
+/// `None` when the picture should stay as it is, including formats other than JPEG and PNG.
 pub fn shrink_picture(data: &[u8]) -> Result<Option<Vec<u8>>> {
     let reader = ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()?;
-    if !matches!(reader.format(), Some(ImageFormat::Jpeg | ImageFormat::Png)) {
-        return Ok(None);
-    }
+    let png = match reader.format() {
+        Some(ImageFormat::Png) => true,
+        Some(ImageFormat::Jpeg) => false,
+        _ => return Ok(None),
+    };
     let mut decoder = reader.into_decoder()?;
-    if decoder.color_type().has_alpha() {
-        return Ok(None);
-    }
     let (width, height) = decoder.dimensions();
     let oversized = width.max(height) > MAX_SIDE;
-    if !oversized && data.len() <= MAX_BYTES {
+    if !png && !oversized && data.len() <= MAX_BYTES {
         return Ok(None);
     }
     let orientation = decoder.orientation()?;
     let mut img = image::DynamicImage::from_decoder(decoder)?;
     img.apply_orientation(orientation);
-    let recompressed = recompress(img.to_rgb8())?;
-    Ok((oversized || recompressed.len() * 10 <= data.len() * 9).then_some(recompressed))
+    let rgb = if img.color().has_alpha() { on_white(&img.to_rgba8()) } else { img.to_rgb8() };
+    let recompressed = recompress(rgb)?;
+    Ok((png || oversized || recompressed.len() * 10 <= data.len() * 9).then_some(recompressed))
+}
+
+/// Blends a picture with transparency onto a white background.
+fn on_white(rgba: &image::RgbaImage) -> image::RgbImage {
+    image::RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+        let [r, g, b, a] = rgba.get_pixel(x, y).0;
+        let blend = |c: u8| ((u16::from(c) * u16::from(a) + 255 * (255 - u16::from(a))) / 255) as u8;
+        image::Rgb([blend(r), blend(g), blend(b)])
+    })
 }
 
 /// True when the directory listing contains exactly this file name (case-sensitive check).
@@ -392,7 +401,7 @@ mod tests {
         let smaller = shrink_picture(&heavy).unwrap().expect("re-encoded");
         assert!(smaller.len() < heavy.len());
         assert!(shrink_picture(b"GIF89a not supported").unwrap().is_none());
-        // A big PNG becomes a resized JPEG; one with transparency stays.
+        // Any PNG becomes a JPEG: a big one is resized, transparency ends up white.
         let png = |img: image::DynamicImage| {
             let mut out = std::io::Cursor::new(Vec::new());
             img.write_to(&mut out, ImageFormat::Png).unwrap();
@@ -402,8 +411,12 @@ mod tests {
         let converted = shrink_picture(&big_png).unwrap().expect("converted");
         assert_eq!(image::guess_format(&converted).unwrap(), ImageFormat::Jpeg);
         assert_eq!(image::load_from_memory(&converted).unwrap().width(), 2000);
-        let alpha = png(image::RgbaImage::from_pixel(2400, 1200, image::Rgba([9, 9, 9, 0])).into());
-        assert!(shrink_picture(&alpha).unwrap().is_none());
+        let small = png(image::RgbImage::from_pixel(300, 300, image::Rgb([9, 9, 9])).into());
+        let converted = shrink_picture(&small).unwrap().expect("converted");
+        assert_eq!(image::load_from_memory(&converted).unwrap().width(), 300);
+        let clear = png(image::RgbaImage::from_pixel(64, 64, image::Rgba([9, 9, 9, 0])).into());
+        let white = image::load_from_memory(&shrink_picture(&clear).unwrap().expect("converted")).unwrap().to_rgb8();
+        assert!(white.get_pixel(10, 10).0.iter().all(|&c| c > 245), "{:?}", white.get_pixel(10, 10));
     }
 
     #[test]

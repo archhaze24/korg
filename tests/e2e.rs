@@ -452,8 +452,13 @@ fn check_follows_retagged_and_renamed_tracks() {
     }
     let fx = Fixture::new();
     fx.korg_ok(&["run", "--skip", "lyrics"]);
+    // A read-only check leaves the report of the last real run alone.
+    let report = fx.dest.join(korg::pipeline::REPORT_NAME);
+    fs::write(&report, "{}").unwrap();
     let clean = fx.korg_ok(&["check"]);
     assert!(clean.contains("3 albums compared, 0 differ"), "{clean}");
+    assert!(report.is_file());
+    fs::remove_file(&report).unwrap();
 
     // Retag in the source: the Opus file gets the new title and keeps its gain tags.
     let multi = fx.source.join("Test Artist/2002 - Multi/CD1/01. One.flac");

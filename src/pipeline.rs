@@ -60,9 +60,10 @@ impl Steps {
         self.encode || self.assets || self.gain || self.check
     }
 
-    /// Anything besides read-only analysis, so the libraries need the lock.
-    fn writes(&self) -> bool {
-        self.covers || self.lyrics || self.uses_dest()
+    /// Anything besides read-only analysis, so the libraries need the lock and the
+    /// destination gets a report. `check` writes only with `--fix`.
+    fn writes(&self, fix: bool) -> bool {
+        self.covers || self.lyrics || self.encode || self.assets || self.gain || (self.check && fix)
     }
 
     fn count(&self) -> usize {
@@ -142,8 +143,10 @@ impl<'a> Pipeline<'a> {
         if steps.uses_dest() && overlaps(&source, &dest) {
             bail!("Source and destination must not overlap: {} / {}", source.display(), dest.display());
         }
-        // Held until the run ends. A dry run changes nothing and may run next to a real one.
-        let _lock = if opts.dry_run || !steps.writes() {
+        // Held until the run ends. A dry run and read-only steps change nothing and may run
+        // next to a real run.
+        let writes = steps.writes(opts.fix) && !opts.dry_run;
+        let _lock = if !writes {
             None
         } else {
             let folders: &[&Path] = if steps.uses_dest() { &[&source, &dest] } else { &[&source] };
@@ -161,7 +164,7 @@ impl<'a> Pipeline<'a> {
         } else {
             None
         };
-        if steps.writes() && self.journal.exists() {
+        if writes && self.journal.exists() {
             bail!("Pending filename restoration ({}): run `korg restore-names` first", self.journal.display());
         }
         if opts.jobs < 1 {
@@ -190,7 +193,7 @@ impl<'a> Pipeline<'a> {
         if opts.dry_run {
             self.ui.plain("Dry run: nothing will be changed.");
         }
-        if steps.uses_dest() && !opts.dry_run {
+        if steps.uses_dest() && writes {
             fs::create_dir_all(&dest).with_context(|| format!("create {}", dest.display()))?;
         }
 
@@ -241,7 +244,9 @@ impl<'a> Pipeline<'a> {
 
     fn finish(&self, opts: &Options, dest: &Path, counts: &Counts) -> Result<Outcome> {
         let errors = self.errors.lock().expect("errors lock").clone();
-        if opts.steps.uses_dest() && !opts.dry_run && dest.is_dir() {
+        // A read-only check leaves the report of the last real run alone.
+        let reports = opts.steps.uses_dest() && opts.steps.writes(opts.fix) && !opts.dry_run;
+        if reports && dest.is_dir() {
             let report = dest.join(REPORT_NAME);
             if errors.is_empty() {
                 let _ = fs::remove_file(&report);
@@ -267,7 +272,7 @@ impl<'a> Pipeline<'a> {
             return Ok(Outcome::Clean);
         }
         self.ui.error(summary);
-        if opts.steps.uses_dest() && !opts.dry_run {
+        if reports {
             self.ui.plain(format!("  Report: {}", opts.dest.join(REPORT_NAME).display()));
         }
         Ok(Outcome::Errors)

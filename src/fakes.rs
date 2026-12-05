@@ -11,11 +11,14 @@
 //! Transcodes from high-bitrate files (MP3 V0 or 320 kbit/s, AAC 256 kbit/s) may keep content
 //! above [`LOSSY_BELOW_HZ`] and are then not found; LAME at 320 kbit/s cuts at 20 kHz and is.
 
-use std::path::Path;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result};
 use rustfft::FftPlanner;
 use rustfft::num_complex::Complex;
+use serde::{Deserialize, Serialize};
 
 /// Audio skipped at the start (intros are often quiet) and the amount analyzed after it.
 const SKIP_SECONDS: u64 = 5;
@@ -36,8 +39,12 @@ const NYQUIST_MARGIN_HZ: f64 = 1500.0;
 pub const LOSSY_BELOW_HZ: f64 = 20_600.0;
 pub const UPSAMPLED_BELOW_HZ: f64 = 30_000.0;
 
+/// Bump whenever a change to [`analyze_flac`] changes its results, so the analyses cached by
+/// earlier versions are redone. Thresholds in [`Analysis::verdict`] need no bump.
+const ANALYSIS_VERSION: u32 = 1;
+
 /// What the decoded audio looks like.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Analysis {
     pub sample_rate: u32,
     pub bits: u32,
@@ -75,6 +82,79 @@ impl Analysis {
             }
             _ => Verdict::Clean,
         }
+    }
+}
+
+/// Size and modification time of a file: while both stay the same, its cached analysis holds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Stamp {
+    size: u64,
+    secs: u64,
+    nanos: u32,
+}
+
+impl Stamp {
+    pub fn of(path: &Path) -> Result<Self> {
+        let meta = std::fs::metadata(path).with_context(|| format!("read {}", path.display()))?;
+        let modified = meta.modified()?.duration_since(UNIX_EPOCH).unwrap_or_default();
+        Ok(Self { size: meta.len(), secs: modified.as_secs(), nanos: modified.subsec_nanos() })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Entry {
+    stamp: Stamp,
+    analysis: Analysis,
+}
+
+/// Analyses of earlier runs, keyed by path, so a run analyzes only new and changed files.
+/// Paths that are not valid UTF-8 are not cached.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Cache {
+    version: u32,
+    entries: BTreeMap<String, Entry>,
+}
+
+impl Default for Cache {
+    fn default() -> Self {
+        Self { version: ANALYSIS_VERSION, entries: BTreeMap::new() }
+    }
+}
+
+impl Cache {
+    /// Loads the cache from `path`. A missing or unreadable file, or one written by a version
+    /// that analyzed differently, is an empty cache: losing it only costs time.
+    pub fn load(path: &Path) -> Self {
+        std::fs::read(path)
+            .ok()
+            .and_then(|data| serde_json::from_slice::<Self>(&data).ok())
+            .filter(|cache| cache.version == ANALYSIS_VERSION)
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        crate::fsutil::atomic_write(path, &serde_json::to_vec(self)?)
+    }
+
+    pub fn get(&self, track: &Path, stamp: &Stamp) -> Option<Analysis> {
+        let entry = self.entries.get(track.to_str()?)?;
+        (entry.stamp == *stamp).then(|| entry.analysis.clone())
+    }
+
+    pub fn insert(&mut self, track: &Path, stamp: Stamp, analysis: Analysis) {
+        if let Some(key) = track.to_str() {
+            self.entries.insert(key.to_string(), Entry { stamp, analysis });
+        }
+    }
+
+    /// Drops the entries under `root` whose file is not in `present` (deleted or renamed), and
+    /// keeps everything outside `root`, which this run did not look at.
+    pub fn prune(&mut self, root: &Path, present: &[&PathBuf]) {
+        let present: HashSet<&Path> = present.iter().map(|p| p.as_path()).collect();
+        self.entries.retain(|key, _| {
+            let path = Path::new(key);
+            !path.starts_with(root) || present.contains(path)
+        });
     }
 }
 
@@ -292,6 +372,35 @@ mod tests {
         }
         out.truncate(total);
         out
+    }
+
+    #[test]
+    fn cache_holds_while_the_file_is_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let (lib, other) = (dir.path().join("lib"), dir.path().join("other"));
+        std::fs::create_dir_all(&lib).unwrap();
+        let (kept, gone, outside) = (lib.join("a.flac"), lib.join("b.flac"), other.join("c.flac"));
+        std::fs::write(&kept, b"one").unwrap();
+        let analysis = Analysis { sample_rate: 44_100, bits: 16, used_bits: 16, cutoff: Some(16_000.0) };
+        let stamp = Stamp::of(&kept).unwrap();
+        let mut cache = Cache::default();
+        for path in [&kept, &gone, &outside] {
+            cache.insert(path, stamp.clone(), analysis.clone());
+        }
+        cache.prune(&lib, &[&kept]);
+        let file = dir.path().join("state/fakes-cache.json");
+        cache.save(&file).unwrap();
+
+        let cache = Cache::load(&file);
+        assert_eq!(cache.get(&kept, &stamp), Some(analysis.clone()));
+        assert_eq!(cache.get(&gone, &stamp), None, "pruned: no longer in the library");
+        assert_eq!(cache.get(&outside, &stamp), Some(analysis), "outside the pruned folder");
+        std::fs::write(&kept, b"changed").unwrap();
+        assert_eq!(cache.get(&kept, &Stamp::of(&kept).unwrap()), None, "the file changed");
+
+        let other_version = Cache { version: ANALYSIS_VERSION + 1, entries: cache.entries };
+        other_version.save(&file).unwrap();
+        assert!(Cache::load(&file).entries.is_empty(), "analyzed by another version");
     }
 
     #[test]

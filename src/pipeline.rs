@@ -426,25 +426,38 @@ impl<'a> Pipeline<'a> {
                 return;
             }
         };
+        let cache_path = self.journal.with_file_name("fakes-cache.json");
+        let mut cache = fakes::Cache::load(&cache_path);
         let bar = self.ui.bar(flacs.len() as u64, "fakes");
-        let results: Vec<(&PathBuf, Option<Result<fakes::Analysis>>)> = pool.install(|| {
+        // A fresh analysis comes with the stamp to cache it under; a cached one without.
+        type Probe = (Result<fakes::Analysis>, Option<fakes::Stamp>);
+        let results: Vec<(&PathBuf, Option<Probe>)> = pool.install(|| {
             flacs
                 .par_iter()
                 .map(|track| {
                     if self.cancelled() {
                         return (*track, None);
                     }
-                    let result = fakes::analyze_flac(track);
+                    let stamp = fakes::Stamp::of(track).ok();
+                    let probe = match stamp.as_ref().and_then(|s| cache.get(track, s)) {
+                        Some(analysis) => (Ok(analysis), None),
+                        None => (fakes::analyze_flac(track), stamp),
+                    };
                     bar.inc(1);
-                    (*track, Some(result))
+                    (*track, Some(probe))
                 })
                 .collect()
         });
         bar.finish_and_clear();
         let mut albums: BTreeMap<&Path, Vec<fakes::Analysis>> = BTreeMap::new();
+        let mut analyzed = 0;
         for (track, result) in results {
             match result {
-                Some(Ok(analysis)) => {
+                Some((Ok(analysis), stamp)) => {
+                    if let Some(stamp) = stamp {
+                        analyzed += 1;
+                        cache.insert(track, stamp, analysis.clone());
+                    }
                     let cutoff = analysis.cutoff.map_or("none".to_string(), |c| format!("{:.1} kHz", c / 1000.0));
                     self.ui.detail(format!(
                         "{}: {} Hz, {} of {} bits used, cutoff {cutoff}",
@@ -455,9 +468,13 @@ impl<'a> Pipeline<'a> {
                     ));
                     albums.entry(track.parent().unwrap_or(source)).or_default().push(analysis);
                 }
-                Some(Err(err)) => self.fail("Fakes", track, format!("{err:#}")),
+                Some((Err(err), _)) => self.fail("Fakes", track, format!("{err:#}")),
                 None => {}
             }
+        }
+        cache.prune(source, &flacs);
+        if let Err(err) = cache.save(&cache_path) {
+            self.ui.warn(format!("could not save the analyses for the next run: {err:#}"));
         }
         let khz = |values: &[f64]| {
             let (low, high) = values.iter().fold((f64::MAX, f64::MIN), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
@@ -512,7 +529,14 @@ impl<'a> Pipeline<'a> {
             }
         }
         let checked: usize = albums.values().map(Vec::len).sum();
-        self.ui.info(format!("fakes: {checked} FLAC tracks in {} albums checked, {suspects} suspect", albums.len()));
+        let reused = checked - analyzed;
+        let note = if reused > 0 {
+            format!(" ({reused} unchanged since an earlier check, not decoded again)")
+        } else {
+            String::new()
+        };
+        self.ui
+            .info(format!("fakes: {checked} FLAC tracks in {} albums checked{note}, {suspects} suspect", albums.len()));
         if suspects > 0 {
             self.ui.info("these are suspicions: look at a spectrogram before deleting anything");
         }

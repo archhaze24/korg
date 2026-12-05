@@ -125,6 +125,22 @@ frequency with nothing above it all through the track, a real recording thins ou
 high-bitrate files (MP3 at 320 kbit/s or V0, AAC at 256 kbit/s) may keep content above 20 kHz and then are not
 found.
 
+The results are kept, so the next `korg fakes` decodes only files that are new, moved, or changed in size or
+modification time (retagging changes it too). On a library that has not changed it takes seconds.
+
+## Where korg keeps its state
+
+What is encoded is read from the libraries themselves: an album counts as done when its destination folder exists
+without a `.korg-incomplete` file, and ReplayGain is in the tags of the tracks. Everything else is in a per-user
+folder: `~/Library/Application Support/korg` (macOS), `~/.local/state/korg` (Linux), `%LOCALAPPDATA%\korg`
+(Windows):
+
+- `fakes-cache.json`: results of `korg fakes`; without it every FLAC is decoded again.
+- `lyrics-misses.json`: tracks LRCLIB had no lyrics for; without it they are looked up again.
+- `locks/`: keep two korgs off the same library; safe to delete while no korg runs.
+- `renames.json`: albums renamed for long paths (see below). It is left behind only by a crash: run
+  `korg restore-names` before deleting it, or the albums keep their short names.
+
 ## Long paths
 
 If `opusenc` says a path was not found, the track is copied to a short temporary path and encoded there. Such

@@ -5,9 +5,15 @@ of each FLAC (after the first 5 seconds) and lists the albums with such tracks, 
 the album is affected. It changes nothing and may run next to a `korg run`.
 
 ```text
-▲ Some Artist/2019 - Album: 12 of 12 tracks decoded from MP3 (cut off at 16.0-16.4 kHz, like a 128 kbit/s MP3)
-▲ Other Artist/2003 - Record: 1 of 10 tracks decoded from AAC
-    04 - Song.flac: AAC frame grid
+▲ Some Artist/2019 - Album
+  12 of 12 tracks decoded from MP3 (cut off at 16.0-16.4 kHz, like a 128 kbit/s MP3)
+
+▲ Other Artist/2003 - Record
+  2 of 10 tracks decoded from AAC
+  1 of 10 tracks cut off at 15.8 kHz like a 128 kbit/s MP3, without a frame grid (a weaker sign: maybe a real low-passed master)
+  ├─ 04 - Song.flac     AAC frame grid
+  ├─ 07 - Other.flac    AAC frame grid, cut off at 16.4 kHz
+  └─ 09 - Outro.flac    cut off at 15.8 kHz, no frame grid
 ```
 
 ## The frame grid

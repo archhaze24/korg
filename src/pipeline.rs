@@ -534,7 +534,7 @@ impl<'a> Pipeline<'a> {
                     }
                     fakes::Verdict::Clean => unreachable!(),
                 };
-                flagged.push(format!("  {}: {what}", rel(album, track)));
+                flagged.push((rel(album, track), what));
             }
             if flagged.is_empty() {
                 continue;
@@ -545,6 +545,7 @@ impl<'a> Pipeline<'a> {
                 sorted.sort_by(f64::total_cmp);
                 sorted[sorted.len() / 2]
             };
+            let mut notes = Vec::new();
             for (codec, (count, cutoffs)) in &decoded {
                 let detail = match codec {
                     fakes::Codec::Mp3 if cutoffs.len() * 2 > *count => {
@@ -553,11 +554,11 @@ impl<'a> Pipeline<'a> {
                     fakes::Codec::Mp3 => " (224 kbit/s or more, or VBR)".to_string(),
                     _ => String::new(),
                 };
-                self.ui.warn(format!("{label}: {count} of {total} tracks decoded from {}{detail}", codec.name()));
+                notes.push(format!("{count} of {total} tracks decoded from {}{detail}", codec.name()));
             }
             if !lossy.is_empty() {
-                self.ui.warn(format!(
-                    "{label}: {} of {total} tracks cut off at {}, like {}, but without a codec's frame grid (weaker: maybe a real low-passed master)",
+                notes.push(format!(
+                    "{} of {total} tracks cut off at {} like {}, without a frame grid (a weaker sign: maybe a real low-passed master)",
                     lossy.len(),
                     khz(&lossy),
                     fakes::bitrate_guess(median(&lossy))
@@ -565,25 +566,21 @@ impl<'a> Pipeline<'a> {
             }
             if !upsampled.is_empty() {
                 let cutoffs: Vec<f64> = upsampled.iter().map(|(c, _)| *c).collect();
-                self.ui.warn(format!(
-                    "{label}: {} of {total} tracks are {} kHz with nothing above {}: upsampled from 44.1 or 48 kHz",
+                notes.push(format!(
+                    "{} of {total} tracks are {} kHz with nothing above {}: upsampled from 44.1 or 48 kHz",
                     upsampled.len(),
                     upsampled[0].1 / 1000,
                     khz(&cutoffs)
                 ));
             }
             if let Some((used, bits)) = padded.first() {
-                self.ui.warn(format!(
-                    "{label}: {} of {total} tracks are {bits}-bit with only {used} bits used",
-                    padded.len()
-                ));
+                notes.push(format!("{} of {total} tracks are {bits}-bit with only {used} bits used", padded.len()));
             }
             // Name the tracks unless the whole album is suspect.
-            if flagged.len() < total {
-                for line in flagged {
-                    self.ui.plain(line);
-                }
+            if flagged.len() == total {
+                flagged.clear();
             }
+            self.ui.warn_tree(&label, &notes, &flagged);
         }
         let checked: usize = albums.values().map(Vec::len).sum();
         let reused = checked - analyzed;
@@ -593,6 +590,9 @@ impl<'a> Pipeline<'a> {
             String::new()
         };
         let real = if real > 0 { format!(", {real} tracks hidden by --mark-ok") } else { String::new() };
+        if suspects > 0 {
+            self.ui.plain("");
+        }
         self.ui.info(format!(
             "fakes: {checked} FLAC tracks in {} albums checked{note}, {suspects} albums suspect{real}",
             albums.len()

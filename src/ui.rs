@@ -45,6 +45,21 @@ impl Ui {
         self.emit(format!("  {} {}", style(Emoji("▲", "!")).yellow(), message.as_ref()));
     }
 
+    /// A finding about one thing (`title`), set off by an empty line: `notes` below it, then
+    /// `branches` as a tree of name and detail, the details lined up.
+    pub fn warn_tree(&self, title: &str, notes: &[String], branches: &[(String, String)]) {
+        self.emit(String::new());
+        self.emit(format!("  {} {}", style(Emoji("▲", "!")).yellow(), style(title).bold()));
+        for note in notes {
+            self.emit(format!("    {note}"));
+        }
+        let width = branches.iter().map(|(name, _)| name.chars().count()).max().unwrap_or(0).min(60);
+        for (i, (name, detail)) in branches.iter().enumerate() {
+            let glyph = if i + 1 == branches.len() { Emoji("└─", "`-") } else { Emoji("├─", "|-") };
+            self.emit(format!("    {} {name:<width$}  {}", style(glyph).dim(), style(detail).dim()));
+        }
+    }
+
     pub fn error(&self, message: impl AsRef<str>) {
         self.emit(format!("  {} {}", style(Emoji("✘", "x")).red().bold(), message.as_ref()));
     }

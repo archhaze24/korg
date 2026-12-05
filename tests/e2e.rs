@@ -452,10 +452,10 @@ fn fakes_finds_a_flac_made_from_mp3() {
     };
     let fakes = || {
         let text = korg(&[]);
-        assert!(text.contains("Transcode: 1 of 2 tracks decoded from MP3 (cut off at 16."), "{text}");
+        assert!(text.contains("Transcode\n    1 of 2 tracks decoded from MP3 (cut off at 16."), "{text}");
         assert!(text.contains("like a 128 kbit/s MP3)"), "{text}");
-        assert!(text.contains("  01.flac: MP3 frame grid, cut off at 16."), "{text}");
-        assert!(text.contains("High: 1 of 1 tracks decoded from MP3 (224 kbit/s or more"), "{text}");
+        assert!(text.contains(" 01.flac  MP3 frame grid, cut off at 16."), "{text}");
+        assert!(text.contains("High\n    1 of 1 tracks decoded from MP3 (224 kbit/s or more"), "{text}");
         assert!(!text.contains("02.flac") && !text.contains("Real:"), "{text}");
         text
     };

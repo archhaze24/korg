@@ -421,6 +421,12 @@ fn fakes_finds_a_flac_made_from_mp3() {
     run_ok(Command::new("lame").args(["--quiet", "-b", "128"]).arg(&wav).arg(&mp3));
     run_ok(Command::new("lame").args(["--quiet", "--decode"]).arg(&mp3).arg(&decoded));
     run_ok(Command::new("flac").args(["-s", "-f", "-o"]).arg(source.join("Transcode/01.flac")).arg(&decoded));
+    // Some taggers put an ID3v2 tag (here 20 bytes of padding) in front of the FLAC stream.
+    let transcode = source.join("Transcode/01.flac");
+    let mut tagged = b"ID3\x03\x00\x00\x00\x00\x00\x14".to_vec();
+    tagged.extend_from_slice(&[0; 20]);
+    tagged.extend_from_slice(&fs::read(&transcode).unwrap());
+    fs::write(&transcode, tagged).unwrap();
 
     let out = Command::new(env!("CARGO_BIN_EXE_korg"))
         .args(["fakes", "--source"])

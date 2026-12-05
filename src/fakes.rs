@@ -91,8 +91,9 @@ pub fn bitrate_guess(cutoff: f64) -> &'static str {
 /// Decodes the part of a FLAC file that is analyzed and inspects it.
 pub fn analyze_flac(path: &Path) -> Result<Analysis> {
     let options = claxon::FlacReaderOptions { metadata_only: false, read_vorbis_comment: false };
+    let file = open_past_id3(path).with_context(|| format!("open {}", path.display()))?;
     let mut reader =
-        claxon::FlacReader::open_ext(path, options).with_context(|| format!("decode {}", path.display()))?;
+        claxon::FlacReader::new_ext(file, options).with_context(|| format!("decode {}", path.display()))?;
     let info = reader.streaminfo();
     let rate = u64::from(info.sample_rate);
     let total = info.samples.unwrap_or(u64::MAX);
@@ -132,6 +133,24 @@ pub fn analyze_flac(path: &Path) -> Result<Analysis> {
         used_bits,
         cutoff: cutoff_of(&spectrum.levels(), info.sample_rate),
     })
+}
+
+/// Opens a FLAC file positioned at its `fLaC` marker. Some taggers put an ID3v2 tag in front
+/// of it; libFLAC (and so opusenc) skips it, claxon refuses it.
+fn open_past_id3(path: &Path) -> std::io::Result<std::io::BufReader<std::fs::File>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let mut header = [0u8; 10];
+    let start = match file.read_exact(&mut header) {
+        Ok(()) if &header[..3] == b"ID3" => {
+            // Size is "syncsafe": 7 bits per byte. Flag 0x10 means a 10-byte footer follows.
+            let size = header[6..10].iter().fold(0u64, |size, byte| (size << 7) | u64::from(byte & 0x7f));
+            10 + size + if header[5] & 0x10 != 0 { 10 } else { 0 }
+        }
+        _ => 0,
+    };
+    file.seek(SeekFrom::Start(start))?;
+    Ok(std::io::BufReader::new(file))
 }
 
 /// Running average of the power spectrum, summed over the channels, fed one sample frame at

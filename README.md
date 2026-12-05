@@ -75,7 +75,8 @@ korg doctor                                      # check opusenc, rsgain and the
 ```
 
 All commands but `restore-names` and `doctor` take `-s` and `-d` (or `KORG_SOURCE` and `KORG_DEST`). Try `korg run --dry-run` first on a real
-library. `-j` sets parallel jobs (default: CPU cores minus 2), `-v` prints every checked file. A second korg started
+library. `-j` sets parallel jobs (default: CPU cores minus 2), `-v` prints every checked file. Piped into `tee` or a file,
+korg prints plain lines, with the progress of long steps every 15 seconds. A second korg started
 on the same folders stops with an error; don't edit the source in Picard meanwhile. Hidden files and folders (such
 as macOS `._*` files or Syncthing's `.stversions`) are ignored.
 

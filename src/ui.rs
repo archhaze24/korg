@@ -73,7 +73,11 @@ impl Ui {
                 .progress_chars("=> "),
         );
         bar.set_prefix(label.to_string());
-        bar.enable_steady_tick(Duration::from_millis(120));
+        if self.tty {
+            bar.enable_steady_tick(Duration::from_millis(120));
+        } else {
+            report_progress(&bar, label.to_string());
+        }
         bar
     }
 
@@ -81,4 +85,24 @@ impl Ui {
     pub fn suspend<R>(&self, f: impl FnOnce() -> R) -> R {
         self.multi.suspend(f)
     }
+}
+
+/// How often a hidden bar prints its position.
+const PLAIN_PROGRESS_EVERY: Duration = Duration::from_secs(15);
+
+/// Without a terminal the bar is hidden; print a plain progress line now and then instead, so
+/// that output piped through `tee` or into a log still shows that a long step is moving.
+fn report_progress(bar: &ProgressBar, label: String) {
+    let weak = bar.downgrade();
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(PLAIN_PROGRESS_EVERY);
+            let Some(bar) = weak.upgrade() else { break };
+            if bar.is_finished() {
+                break;
+            }
+            let (pos, len) = (bar.position(), bar.length().unwrap_or(0));
+            eprintln!("  {label}: {pos}/{len}");
+        }
+    });
 }

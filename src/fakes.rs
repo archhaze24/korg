@@ -8,8 +8,11 @@
 //! always zero (padded 16-bit audio) and hi-res files with nothing above the CD range
 //! (upsampled). The result is a suspicion, not proof: check a spectrogram before deleting.
 //!
-//! Transcodes from high-bitrate files (MP3 V0 or 320 kbit/s, AAC 256 kbit/s) may keep content
-//! above [`LOSSY_BELOW_HZ`] and are then not found; LAME at 320 kbit/s cuts at 20 kHz and is.
+//! Cutoffs between [`LOSSY_BELOW_HZ`] and 20.5 kHz are not reported: mastering and the
+//! anti-aliasing filters of older converters cut there too, and on real libraries they made
+//! most of the hits, while MP3 at 224-320 kbit/s cuts at the same place. Cutoffs below
+//! [`LOSSY_ABOVE_HZ`] are quiet or dark tracks without treble: an encoder cuts that low only
+//! at 56 kbit/s and less.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -36,12 +39,13 @@ const NYQUIST_MARGIN_HZ: f64 = 1500.0;
 /// Below this, a cutoff means a lossy source; above it in a hi-res file, upsampling. The
 /// filter of a resampler leaves content a few kilohertz past the old Nyquist frequency
 /// (25.8 kHz for 44.1 kHz upsampled to 96 kHz by ffmpeg), hence the margin.
-pub const LOSSY_BELOW_HZ: f64 = 20_600.0;
+pub const LOSSY_ABOVE_HZ: f64 = 11_000.0;
+pub const LOSSY_BELOW_HZ: f64 = 19_000.0;
 pub const UPSAMPLED_BELOW_HZ: f64 = 30_000.0;
 
 /// Bump whenever a change to [`analyze_flac`] changes its results, so the analyses cached by
 /// earlier versions are redone. Thresholds in [`Analysis::verdict`] need no bump.
-const ANALYSIS_VERSION: u32 = 1;
+const ANALYSIS_VERSION: u32 = 2;
 
 /// What the decoded audio looks like.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -52,6 +56,9 @@ pub struct Analysis {
     pub used_bits: u32,
     /// Frequency (Hz) where the spectrum falls off a cliff, if it does.
     pub cutoff: Option<f64>,
+    /// MD5 of the decoded audio from the FLAC header (hex), if the encoder stored one. It
+    /// stays the same through retagging and renaming, so reviews are keyed by it.
+    pub md5: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -75,8 +82,10 @@ pub enum Verdict {
 impl Analysis {
     pub fn verdict(&self) -> Verdict {
         match self.cutoff {
-            Some(cutoff) if cutoff < LOSSY_BELOW_HZ => Verdict::Lossy { cutoff },
-            Some(cutoff) if self.sample_rate > 48_000 && cutoff < UPSAMPLED_BELOW_HZ => Verdict::Upsampled { cutoff },
+            Some(cutoff) if (LOSSY_ABOVE_HZ..LOSSY_BELOW_HZ).contains(&cutoff) => Verdict::Lossy { cutoff },
+            Some(cutoff) if self.sample_rate > 48_000 && (LOSSY_BELOW_HZ..UPSAMPLED_BELOW_HZ).contains(&cutoff) => {
+                Verdict::Upsampled { cutoff }
+            }
             _ if self.bits > 16 && self.used_bits <= 16 => {
                 Verdict::Padded { used_bits: self.used_bits, bits: self.bits }
             }
@@ -163,8 +172,7 @@ pub fn bitrate_guess(cutoff: f64) -> &'static str {
     match cutoff {
         c if c < 15_500.0 => "a low-bitrate lossy file",
         c if c < 17_500.0 => "a 128 kbit/s MP3",
-        c if c < 19_300.0 => "a 160-192 kbit/s MP3",
-        _ => "a 224-320 kbit/s MP3 or AAC",
+        _ => "a 160-192 kbit/s MP3",
     }
 }
 
@@ -212,7 +220,58 @@ pub fn analyze_flac(path: &Path) -> Result<Analysis> {
         bits: info.bits_per_sample,
         used_bits,
         cutoff: cutoff_of(&spectrum.levels(), info.sample_rate),
+        md5: md5_hex(&info.md5sum),
     })
+}
+
+/// The audio MD5 of a FLAC file, read from its header without decoding.
+pub fn audio_md5(path: &Path) -> Result<Option<String>> {
+    let options = claxon::FlacReaderOptions { metadata_only: true, read_vorbis_comment: false };
+    let file = open_past_id3(path).with_context(|| format!("open {}", path.display()))?;
+    let reader = claxon::FlacReader::new_ext(file, options).with_context(|| format!("read {}", path.display()))?;
+    Ok(md5_hex(&reader.streaminfo().md5sum))
+}
+
+/// Hex form of a FLAC audio MD5; all zeros means the encoder did not compute one.
+fn md5_hex(sum: &[u8; 16]) -> Option<String> {
+    (sum != &[0; 16]).then(|| sum.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Suspect tracks someone looked at and found real, so they are not reported again. Keyed by
+/// audio MD5, so a mark survives retagging, renaming and moving, and ends when the audio is
+/// replaced. The value is where the track was when it was marked, for people reading the file.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Reviews {
+    real: BTreeMap<String, String>,
+}
+
+impl Reviews {
+    /// Loads the marks from `path`; a missing file means none. Unlike the cache, a file that
+    /// cannot be read is an error: going on would drop the marks at the next save.
+    pub fn load(path: &Path) -> Result<Self> {
+        match std::fs::read(path) {
+            Ok(data) => serde_json::from_slice(&data).with_context(|| format!("read {}", path.display())),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(err) => Err(err).with_context(|| format!("read {}", path.display())),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        crate::fsutil::atomic_write(path, &serde_json::to_vec_pretty(self)?)
+    }
+
+    pub fn is_real(&self, md5: Option<&str>) -> bool {
+        md5.is_some_and(|md5| self.real.contains_key(md5))
+    }
+
+    /// Marks the track as real, or removes the mark. Returns whether anything changed.
+    pub fn set(&mut self, md5: &str, real: bool, path: &Path) -> bool {
+        if real {
+            self.real.insert(md5.to_string(), path.to_string_lossy().into_owned()).is_none()
+        } else {
+            self.real.remove(md5).is_some()
+        }
+    }
 }
 
 /// Opens a FLAC file positioned at its `fLaC` marker. Some taggers put an ID3v2 tag in front
@@ -381,7 +440,7 @@ mod tests {
         std::fs::create_dir_all(&lib).unwrap();
         let (kept, gone, outside) = (lib.join("a.flac"), lib.join("b.flac"), other.join("c.flac"));
         std::fs::write(&kept, b"one").unwrap();
-        let analysis = Analysis { sample_rate: 44_100, bits: 16, used_bits: 16, cutoff: Some(16_000.0) };
+        let analysis = Analysis { sample_rate: 44_100, bits: 16, used_bits: 16, cutoff: Some(16_000.0), md5: None };
         let stamp = Stamp::of(&kept).unwrap();
         let mut cache = Cache::default();
         for path in [&kept, &gone, &outside] {
@@ -434,16 +493,22 @@ mod tests {
     #[test]
     fn upsampled_hi_res_is_found() {
         let cutoff = find_cutoff(&noise(3, 96_000, Some(22_050.0)), 96_000).expect("cutoff");
-        let analysis = Analysis { sample_rate: 96_000, bits: 24, used_bits: 24, cutoff: Some(cutoff) };
+        let analysis = Analysis { sample_rate: 96_000, bits: 24, used_bits: 24, cutoff: Some(cutoff), md5: None };
         assert!(matches!(analysis.verdict(), Verdict::Upsampled { .. }), "{analysis:?}");
     }
 
     #[test]
     fn verdicts() {
-        let base = Analysis { sample_rate: 44_100, bits: 16, used_bits: 16, cutoff: None };
+        let base = Analysis { sample_rate: 44_100, bits: 16, used_bits: 16, cutoff: None, md5: None };
         assert_eq!(base.verdict(), Verdict::Clean);
         let lossy = Analysis { cutoff: Some(16_000.0), ..base.clone() };
         assert_eq!(lossy.verdict(), Verdict::Lossy { cutoff: 16_000.0 });
+        // A mastering low-pass near 20 kHz, and a dark track without treble.
+        for cutoff in [20_200.0, 2_000.0] {
+            assert_eq!(Analysis { cutoff: Some(cutoff), ..base.clone() }.verdict(), Verdict::Clean, "{cutoff}");
+        }
+        let quiet_hi_res = Analysis { sample_rate: 96_000, bits: 24, used_bits: 24, cutoff: Some(2_000.0), md5: None };
+        assert_eq!(quiet_hi_res.verdict(), Verdict::Clean);
         let padded = Analysis { bits: 24, used_bits: 16, ..base.clone() };
         assert_eq!(padded.verdict(), Verdict::Padded { used_bits: 16, bits: 24 });
         // 48 kHz with a cutoff at 22 kHz is a normal converter filter, not upsampling.

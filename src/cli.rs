@@ -12,7 +12,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use crate::encode::DEFAULT_BITRATE;
 use crate::gain;
 use crate::lyrics::Lrclib;
-use crate::pipeline::{Options, Outcome, Pipeline, Steps};
+use crate::pipeline::{Options, Outcome, Pipeline, Steps, mark_fakes};
 use crate::tools;
 use crate::ui::Ui;
 
@@ -42,7 +42,7 @@ pub enum Command {
     /// Compare encoded albums with the source: missing, retagged, re-ripped and extra tracks
     Check(CheckArgs),
     /// Find FLACs made from MP3 or other lossy files, and fake hi-res (upsampled or padded)
-    Fakes(CommonArgs),
+    Fakes(FakesArgs),
     /// Undo path shortening left behind by an interrupted ReplayGain run
     RestoreNames,
     /// Check that opusenc and rsgain are installed and configured
@@ -121,6 +121,21 @@ pub struct CheckArgs {
     /// with missing or re-ripped tracks so the next run encodes just those
     #[arg(long)]
     pub fix: bool,
+}
+
+#[derive(Args, Clone)]
+pub struct FakesArgs {
+    #[command(flatten)]
+    pub common: CommonArgs,
+
+    /// Mark the tracks of these albums or files as real after checking them, so they are no longer
+    /// reported (paths relative to the source). Nothing is analyzed in this run
+    #[arg(long, value_name = "PATH", num_args = 1.., conflicts_with = "unmark")]
+    pub mark_ok: Vec<PathBuf>,
+
+    /// Remove the --mark-ok mark from these albums or files
+    #[arg(long, value_name = "PATH", num_args = 1..)]
+    pub unmark: Vec<PathBuf>,
 }
 
 #[derive(ValueEnum, Clone, Copy, PartialEq, Eq, Debug)]
@@ -207,14 +222,20 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
         } else {
             ExitCode::FAILURE
         }),
+        Command::Fakes(args) if !(args.mark_ok.is_empty() && args.unmark.is_empty()) => {
+            let real = !args.mark_ok.is_empty();
+            let targets = if real { args.mark_ok } else { args.unmark };
+            let marks = gain::journal_path().with_file_name("fakes-ok.json");
+            mark_fakes(&ui, &args.common.source, &targets, real, &marks)?;
+            Ok(ExitCode::SUCCESS)
+        }
         command => {
             let steps = steps_for(&command).expect("pipeline command");
             let (common, fix) = match command {
                 Command::Run(args) => (args.common, false),
                 Command::Check(args) => (args.common, args.fix),
-                Command::Covers(c) | Command::Lyrics(c) | Command::Encode(c) | Command::Gain(c) | Command::Fakes(c) => {
-                    (c, false)
-                }
+                Command::Fakes(args) => (args.common, false),
+                Command::Covers(c) | Command::Lyrics(c) | Command::Encode(c) | Command::Gain(c) => (c, false),
                 Command::RestoreNames | Command::Doctor(_) => unreachable!(),
             };
             let cancel = Arc::new(AtomicBool::new(false));

@@ -115,15 +115,29 @@ source album. Delete such folders by hand; korg never does.
 `korg fakes` looks for FLACs in the source that were made from lossy files. An MP3 or AAC encoder cuts off
 the treble sharply (a 128 kbit/s MP3 near 16 kHz, 192 kbit/s near 19 kHz), while a real CD rip fades out
 gradually towards 22 kHz. korg decodes a minute of each FLAC (after the first 5 seconds) and lists every album with
-a track whose spectrum ends in such a cliff, with a guess of the source bitrate. It also reports fake hi-res:
-24-bit files whose last 8 bits are always empty, and 88.2-192 kHz files with nothing above about 30 kHz (upsampled
-from 44.1 or 48 kHz).
+a track whose spectrum ends in such a cliff between 11 and 19 kHz, with a guess of the source bitrate, and names the
+tracks when only some of the album is suspect. It also reports fake hi-res: 24-bit files whose last 8 bits are
+always empty, and 88.2-192 kHz files with nothing above about 30 kHz (upsampled from 44.1 or 48 kHz).
 
 It changes nothing and may run next to a `korg run`. Treat a hit as a suspicion and look at a spectrogram (for
 example in Spek or Audacity) before deleting anything: a transcode shows a hard horizontal edge at the reported
-frequency with nothing above it all through the track, a real recording thins out unevenly. Transcodes from
-high-bitrate files (MP3 at 320 kbit/s or V0, AAC at 256 kbit/s) may keep content above 20 kHz and then are not
-found.
+frequency with nothing above it all through the track, a real recording thins out unevenly. A whole album cut at the
+same frequency is a stronger sign than one track. Upsampled files look the same at about 22-26 kHz; padded 24-bit
+files need no check, empty low bits are certain. Not found: transcodes
+from MP3 at 224 kbit/s or more and from AAC, which cut off above 19 kHz, where many real masters end too; and
+anything below 11 kHz, which on real albums is quiet or dark tracks without treble.
+
+After checking a hit that is real, hide it from later runs (paths are relative to the source folder, `-s` or
+`KORG_SOURCE`; a folder marks the tracks it holds now):
+
+```sh
+korg fakes --mark-ok "Artist/2001 - Album"
+korg fakes --mark-ok "Artist/2001 - Album/03 - Track.flac"
+korg fakes --unmark "Artist/2001 - Album"         # report it again
+```
+
+A mark belongs to the audio, not the file name: it stays through retagging, renaming and moving, and ends when the
+track is replaced with a new rip.
 
 The results are kept, so the next `korg fakes` decodes only files that are new, moved, or changed in size or
 modification time (retagging changes it too). On a library that has not changed it takes seconds.
@@ -135,6 +149,7 @@ without a `.korg-incomplete` file, and ReplayGain is in the tags of the tracks. 
 folder: `~/Library/Application Support/korg` (macOS), `~/.local/state/korg` (Linux), `%LOCALAPPDATA%\korg`
 (Windows):
 
+- `fakes-ok.json`: tracks marked with `korg fakes --mark-ok`. The only file here worth a backup.
 - `fakes-cache.json`: results of `korg fakes`; without it every FLAC is decoded again.
 - `lyrics-misses.json`: tracks LRCLIB had no lyrics for; without it they are looked up again.
 - `locks/`: keep two korgs off the same library; safe to delete while no korg runs.

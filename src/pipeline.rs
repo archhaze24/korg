@@ -449,7 +449,7 @@ impl<'a> Pipeline<'a> {
                 .collect()
         });
         bar.finish_and_clear();
-        let mut albums: BTreeMap<&Path, Vec<fakes::Analysis>> = BTreeMap::new();
+        let mut albums: BTreeMap<&Path, Vec<(&PathBuf, fakes::Analysis)>> = BTreeMap::new();
         let mut analyzed = 0;
         for (track, result) in results {
             match result {
@@ -466,7 +466,7 @@ impl<'a> Pipeline<'a> {
                         analysis.used_bits,
                         analysis.bits
                     ));
-                    albums.entry(track.parent().unwrap_or(source)).or_default().push(analysis);
+                    albums.entry(track.parent().unwrap_or(source)).or_default().push((track, analysis));
                 }
                 Some((Err(err), _)) => self.fail("Fakes", track, format!("{err:#}")),
                 None => {}
@@ -484,20 +484,47 @@ impl<'a> Pipeline<'a> {
                 format!("{:.1}-{:.1} kHz", low / 1000.0, high / 1000.0)
             }
         };
-        let mut suspects = 0;
+        let reviews_path = self.journal.with_file_name("fakes-ok.json");
+        let reviews = match fakes::Reviews::load(&reviews_path) {
+            Ok(reviews) => reviews,
+            Err(err) => {
+                self.fail("Fakes", &reviews_path, format!("{err:#}"));
+                return;
+            }
+        };
+        let (mut suspects, mut real) = (0, 0);
         for (album, analyses) in &albums {
             let label = rel_or_root(album.strip_prefix(source).unwrap_or(album));
             let total = analyses.len();
             let (mut lossy, mut upsampled, mut padded) = (Vec::new(), Vec::new(), Vec::new());
-            for analysis in analyses {
-                match analysis.verdict() {
-                    fakes::Verdict::Lossy { cutoff } => lossy.push(cutoff),
-                    fakes::Verdict::Upsampled { cutoff } => upsampled.push((cutoff, analysis.sample_rate)),
-                    fakes::Verdict::Padded { used_bits, bits } => padded.push((used_bits, bits)),
-                    fakes::Verdict::Clean => {}
+            let mut flagged = Vec::new();
+            for (track, analysis) in analyses {
+                let verdict = analysis.verdict();
+                if verdict == fakes::Verdict::Clean {
+                    continue;
                 }
+                if reviews.is_real(analysis.md5.as_deref()) {
+                    real += 1;
+                    continue;
+                }
+                let what = match verdict {
+                    fakes::Verdict::Lossy { cutoff } => {
+                        lossy.push(cutoff);
+                        format!("cut off at {:.1} kHz", cutoff / 1000.0)
+                    }
+                    fakes::Verdict::Upsampled { cutoff } => {
+                        upsampled.push((cutoff, analysis.sample_rate));
+                        format!("nothing above {:.1} kHz", cutoff / 1000.0)
+                    }
+                    fakes::Verdict::Padded { used_bits, bits } => {
+                        padded.push((used_bits, bits));
+                        format!("{used_bits} of {bits} bits used")
+                    }
+                    fakes::Verdict::Clean => unreachable!(),
+                };
+                flagged.push(format!("  {}: {what}", rel(album, track)));
             }
-            if lossy.is_empty() && upsampled.is_empty() && padded.is_empty() {
+            if flagged.is_empty() {
                 continue;
             }
             suspects += 1;
@@ -527,6 +554,12 @@ impl<'a> Pipeline<'a> {
                     padded.len()
                 ));
             }
+            // Name the tracks unless the whole album is suspect.
+            if flagged.len() < total {
+                for line in flagged {
+                    self.ui.plain(line);
+                }
+            }
         }
         let checked: usize = albums.values().map(Vec::len).sum();
         let reused = checked - analyzed;
@@ -535,10 +568,15 @@ impl<'a> Pipeline<'a> {
         } else {
             String::new()
         };
-        self.ui
-            .info(format!("fakes: {checked} FLAC tracks in {} albums checked{note}, {suspects} suspect", albums.len()));
+        let real = if real > 0 { format!(", {real} tracks hidden by --mark-ok") } else { String::new() };
+        self.ui.info(format!(
+            "fakes: {checked} FLAC tracks in {} albums checked{note}, {suspects} albums suspect{real}",
+            albums.len()
+        ));
         if suspects > 0 {
-            self.ui.info("these are suspicions: look at a spectrogram before deleting anything");
+            self.ui.info(
+                "these are suspicions: look at a spectrogram; hide the real ones with `korg fakes --mark-ok ALBUM-OR-TRACK`",
+            );
         }
     }
 
@@ -967,6 +1005,45 @@ fn destination_exists(source: &Path, dest: &Path, album: &Path) -> bool {
             name.ends_with(".opus") || name.ends_with(".mp3")
         })
     })
+}
+
+/// `korg fakes --mark-ok/--unmark`: marks every FLAC in each target (a track or a folder,
+/// relative to the source or to the current folder) as real, or removes the mark.
+pub fn mark_fakes(ui: &Ui, source: &Path, targets: &[PathBuf], real: bool, reviews_path: &Path) -> Result<()> {
+    let source = resolve_path(source)?;
+    let mut reviews = fakes::Reviews::load(reviews_path)?;
+    for target in targets {
+        let path = [source.join(target), resolve_path(target)?]
+            .into_iter()
+            .find(|p| p.exists())
+            .with_context(|| format!("{} not found in {} or the current folder", target.display(), source.display()))?;
+        let flacs: Vec<PathBuf> = if path.is_dir() {
+            list_files(&path)?.into_iter().filter(|p| is_track(p) && !is_mp3(p)).collect()
+        } else {
+            vec![path.clone()]
+        };
+        if flacs.is_empty() {
+            bail!("No FLAC files in {}", path.display());
+        }
+        let mut changed = 0;
+        for flac in &flacs {
+            match fakes::audio_md5(flac)? {
+                Some(md5) => changed += usize::from(reviews.set(&md5, real, flac)),
+                None => ui.warn(format!(
+                    "{}: no audio checksum in the FLAC header, so it cannot be marked (re-encode it with flac to add one)",
+                    rel(&source, flac)
+                )),
+            }
+        }
+        reviews.save(reviews_path)?;
+        let what = if real { "newly marked as real" } else { "unmarked" };
+        ui.ok(format!(
+            "{}: {changed} of {} tracks {what}",
+            rel_or_root(path.strip_prefix(&source).unwrap_or(&path)),
+            flacs.len()
+        ));
+    }
+    Ok(())
 }
 
 /// Every file below `root`, sorted, without hidden files and folders: those are never music

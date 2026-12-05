@@ -430,6 +430,12 @@ fn fakes_finds_a_flac_made_from_mp3() {
 
     // A real track next to the transcode, so the suspect one is named.
     fs::copy(source.join("Real/01.flac"), source.join("Transcode/02.flac")).unwrap();
+    // MP3 at 320 kbit/s keeps the treble to 20 kHz, below which nothing counts as a cutoff;
+    // only its frame grid gives it away.
+    fs::create_dir_all(source.join("High")).unwrap();
+    run_ok(Command::new("lame").args(["--quiet", "-b", "320"]).arg(&wav).arg(&mp3));
+    run_ok(Command::new("lame").args(["--quiet", "--decode"]).arg(&mp3).arg(&decoded));
+    run_ok(Command::new("flac").args(["-s", "-f", "-o"]).arg(source.join("High/01.flac")).arg(&decoded));
 
     let korg = |args: &[&str]| {
         let out = Command::new(env!("CARGO_BIN_EXE_korg"))
@@ -446,29 +452,31 @@ fn fakes_finds_a_flac_made_from_mp3() {
     };
     let fakes = || {
         let text = korg(&[]);
-        assert!(text.contains("Transcode: 1 of 2 tracks cut off at"), "{text}");
-        assert!(text.contains("  01.flac: cut off at 16."), "{text}");
+        assert!(text.contains("Transcode: 1 of 2 tracks decoded from MP3 (cut off at 16."), "{text}");
+        assert!(text.contains("like a 128 kbit/s MP3)"), "{text}");
+        assert!(text.contains("  01.flac: MP3 frame grid, cut off at 16."), "{text}");
+        assert!(text.contains("High: 1 of 1 tracks decoded from MP3 (224 kbit/s or more"), "{text}");
         assert!(!text.contains("02.flac") && !text.contains("Real:"), "{text}");
         text
     };
     let text = fakes();
-    assert!(text.contains("3 FLAC tracks in 2 albums checked, 1 albums suspect"), "{text}");
+    assert!(text.contains("4 FLAC tracks in 3 albums checked, 2 albums suspect"), "{text}");
     // Read-only: no destination folder appears.
     assert!(!root.path().join("encoded").exists());
 
     // The second run decodes only what changed since the first.
     let text = fakes();
-    assert!(text.contains("3 FLAC tracks in 2 albums checked (3 unchanged since an earlier check"), "{text}");
+    assert!(text.contains("4 FLAC tracks in 3 albums checked (4 unchanged since an earlier check"), "{text}");
     run_ok(Command::new("metaflac").arg("--set-tag=TITLE=Retagged").arg(source.join("Real/01.flac")));
     let text = fakes();
-    assert!(text.contains("(2 unchanged since an earlier check"), "{text}");
+    assert!(text.contains("(3 unchanged since an earlier check"), "{text}");
 
     // A track marked as real is not reported, also after a retag; unmarking brings it back.
     let text = korg(&["--mark-ok", "Transcode"]);
     assert!(text.contains("Transcode: 2 of 2 tracks newly marked as real"), "{text}");
     run_ok(Command::new("metaflac").arg("--set-tag=TITLE=Retagged").arg(&transcode));
     let text = korg(&[]);
-    assert!(text.contains("0 albums suspect, 1 tracks hidden by --mark-ok"), "{text}");
+    assert!(text.contains("1 albums suspect, 1 tracks hidden by --mark-ok"), "{text}");
     korg(&["--unmark", "Transcode/01.flac"]);
     fakes();
 }

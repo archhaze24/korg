@@ -50,7 +50,7 @@ korg run --skip lyrics,gain                      # leave steps out
 korg run --dry-run                               # show what would happen
 korg covers | lyrics | encode | gain             # one step only
 korg check [--fix]                               # compare the Opus library with the source
-korg fakes                                       # find FLACs made from MP3s, and fake hi-res
+korg fakes                                       # find FLACs made from MP3, AAC or Vorbis, and fake hi-res
 korg restore-names                               # undo renames after a crash
 ```
 
@@ -112,20 +112,31 @@ source album. Delete such folders by hand; korg never does.
 
 ## Fake FLACs
 
-`korg fakes` looks for FLACs in the source that were made from lossy files. An MP3 or AAC encoder cuts off
-the treble sharply (a 128 kbit/s MP3 near 16 kHz, 192 kbit/s near 19 kHz), while a real CD rip fades out
-gradually towards 22 kHz. korg decodes a minute of each FLAC (after the first 5 seconds) and lists every album with
-a track whose spectrum ends in such a cliff between 11 and 19 kHz, with a guess of the source bitrate, and names the
-tracks when only some of the album is suspect. It also reports fake hi-res: 24-bit files whose last 8 bits are
-always empty, and 88.2-192 kHz files with nothing above about 30 kHz (upsampled from 44.1 or 48 kHz).
+`korg fakes` looks for FLACs in the source that were made from MP3, AAC or Ogg Vorbis files. korg decodes a minute
+of each FLAC (after the first 5 seconds) and lists the albums with such tracks, naming the tracks when only some of
+the album is affected. It changes nothing and may run next to a `korg run`.
 
-It changes nothing and may run next to a `korg run`. Treat a hit as a suspicion and look at a spectrogram (for
-example in Spek or Audacity) before deleting anything: a transcode shows a hard horizontal edge at the reported
-frequency with nothing above it all through the track, a real recording thins out unevenly. A whole album cut at the
-same frequency is a stronger sign than one track. Upsampled files look the same at about 22-26 kHz; padded 24-bit
-files need no check, empty low bits are certain. Not found: transcodes
-from MP3 at 224 kbit/s or more and from AAC, which cut off above 19 kHz, where many real masters end too; and
-anything below 11 kHz, which on real albums is quiet or dark tracks without treble.
+The main test is the codec's frame grid. These encoders cut the audio into frames of fixed length (576 samples for
+MP3, 1024 for AAC and Vorbis) and drop many frequencies in each frame; decoding does not bring them back. korg runs
+the same analysis over the FLAC at every possible frame position: at the encoder's own position the dropped
+frequencies show up as near silence, and genuine audio has no such position. A hit says `decoded from MP3` (or AAC,
+Vorbis) and is close to proof: replace such tracks with a lossless copy from another source. It finds MP3 at 320
+kbit/s or LAME's best VBR setting (V0) and AAC at 256 kbit/s, which sound and look like the original in a
+spectrogram.
+
+The second test is the treble cutoff. An MP3 encoder cuts off the treble sharply (near 16 kHz at 128 kbit/s, 19 kHz
+at 192 kbit/s), while a real recording fades out gradually. A cliff between 11 and 19 kHz without a frame grid is
+reported as a weaker sign, with a guess of the bitrate: a transcode that was resampled or edited after decoding, or a
+genuine master with a steep low-pass. Open such a track in a spectrogram viewer (Spek shows one as soon as a file is
+dropped on it) before deleting it: a transcode shows a flat, hard top edge at the reported frequency all through the
+track, a real recording thins out unevenly. Cutoffs above 19 kHz (where many real masters end) and below 11 kHz
+(quiet or dark tracks without treble) are ignored.
+
+Not found: Opus (it fills the frequencies it drops instead of leaving them empty); transcodes resampled to another
+rate or speed after decoding, unless they keep a cutoff; and some quiet tracks encoded at high bitrates.
+
+It also reports fake hi-res, which is not lossy but no better than CD: 24-bit files whose last 8 bits are always
+empty (16-bit audio padded), and 88.2-192 kHz files with nothing above about 30 kHz (upsampled from 44.1 or 48 kHz).
 
 After checking a hit that is real, hide it from later runs (paths are relative to the source folder, `-s` or
 `KORG_SOURCE`; a folder marks the tracks it holds now):
@@ -139,8 +150,10 @@ korg fakes --unmark "Artist/2001 - Album"         # report it again
 A mark belongs to the audio, not the file name: it stays through retagging, renaming and moving, and ends when the
 track is replaced with a new rip.
 
-The results are kept, so the next `korg fakes` decodes only files that are new, moved, or changed in size or
-modification time (retagging changes it too). On a library that has not changed it takes seconds.
+The first run takes about half a second of CPU time per track, spread over the cores (`-j`): some 10-15 minutes for
+10,000 tracks on 8 cores. The results are kept,
+so the next `korg fakes` decodes only files that are new, moved, or changed in size or modification time (retagging
+changes it too). On a library that has not changed it takes seconds.
 
 ## Where korg keeps its state
 

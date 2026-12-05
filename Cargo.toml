@@ -46,12 +46,15 @@ uuid = { version = "1.29.2", features = ["v4"] }
 walkdir = "2.5.0"
 which = "8.0.6"
 
-# Keep source locations in backtraces while reducing dev and test build work.
+# Keep source locations in backtraces while reducing dev and test build work. The tests
+# decode audio and run the `fakes` filterbanks, which are many times slower unoptimized.
 [profile.dev]
 debug = "line-tables-only"
+opt-level = 1
 
 [profile.dev.package."*"]
 debug = false
+opt-level = 2
 
 [profile.release]
 lto = "thin"

@@ -459,8 +459,9 @@ impl<'a> Pipeline<'a> {
                         cache.insert(track, stamp, analysis.clone());
                     }
                     let cutoff = analysis.cutoff.map_or("none".to_string(), |c| format!("{:.1} kHz", c / 1000.0));
+                    let grid = analysis.grid.map_or("none", |c| c.name());
                     self.ui.detail(format!(
-                        "{}: {} Hz, {} of {} bits used, cutoff {cutoff}",
+                        "{}: {} Hz, {} of {} bits used, cutoff {cutoff}, frame grid {grid}",
                         rel(source, track),
                         analysis.sample_rate,
                         analysis.used_bits,
@@ -497,6 +498,8 @@ impl<'a> Pipeline<'a> {
             let label = rel_or_root(album.strip_prefix(source).unwrap_or(album));
             let total = analyses.len();
             let (mut lossy, mut upsampled, mut padded) = (Vec::new(), Vec::new(), Vec::new());
+            // Per codec: the number of tracks and the cutoffs of those that have one.
+            let mut decoded: BTreeMap<fakes::Codec, (usize, Vec<f64>)> = BTreeMap::new();
             let mut flagged = Vec::new();
             for (track, analysis) in analyses {
                 let verdict = analysis.verdict();
@@ -508,9 +511,18 @@ impl<'a> Pipeline<'a> {
                     continue;
                 }
                 let what = match verdict {
-                    fakes::Verdict::Lossy { cutoff } => {
+                    fakes::Verdict::Decoded { codec, cutoff } => {
+                        let entry = decoded.entry(codec).or_default();
+                        entry.0 += 1;
+                        entry.1.extend(cutoff);
+                        match cutoff {
+                            Some(c) => format!("{} frame grid, cut off at {:.1} kHz", codec.name(), c / 1000.0),
+                            None => format!("{} frame grid", codec.name()),
+                        }
+                    }
+                    fakes::Verdict::CutoffOnly { cutoff } => {
                         lossy.push(cutoff);
-                        format!("cut off at {:.1} kHz", cutoff / 1000.0)
+                        format!("cut off at {:.1} kHz, no frame grid", cutoff / 1000.0)
                     }
                     fakes::Verdict::Upsampled { cutoff } => {
                         upsampled.push((cutoff, analysis.sample_rate));
@@ -528,15 +540,27 @@ impl<'a> Pipeline<'a> {
                 continue;
             }
             suspects += 1;
-            if !lossy.is_empty() {
-                let mut sorted = lossy.clone();
+            let median = |values: &[f64]| {
+                let mut sorted = values.to_vec();
                 sorted.sort_by(f64::total_cmp);
-                let typical = sorted[sorted.len() / 2];
+                sorted[sorted.len() / 2]
+            };
+            for (codec, (count, cutoffs)) in &decoded {
+                let detail = match codec {
+                    fakes::Codec::Mp3 if cutoffs.len() * 2 > *count => {
+                        format!(" (cut off at {}, like {})", khz(cutoffs), fakes::bitrate_guess(median(cutoffs)))
+                    }
+                    fakes::Codec::Mp3 => " (224 kbit/s or more, or VBR)".to_string(),
+                    _ => String::new(),
+                };
+                self.ui.warn(format!("{label}: {count} of {total} tracks decoded from {}{detail}", codec.name()));
+            }
+            if !lossy.is_empty() {
                 self.ui.warn(format!(
-                    "{label}: {} of {total} tracks cut off at {}, like {}",
+                    "{label}: {} of {total} tracks cut off at {}, like {}, but without a codec's frame grid (weaker: maybe a real low-passed master)",
                     lossy.len(),
                     khz(&lossy),
-                    fakes::bitrate_guess(typical)
+                    fakes::bitrate_guess(median(&lossy))
                 ));
             }
             if !upsampled.is_empty() {
@@ -575,7 +599,7 @@ impl<'a> Pipeline<'a> {
         ));
         if suspects > 0 {
             self.ui.info(
-                "these are suspicions: look at a spectrogram; hide the real ones with `korg fakes --mark-ok ALBUM-OR-TRACK`",
+                "a frame grid is near proof; check the rest in a spectrogram, and hide real ones with `korg fakes --mark-ok ALBUM-OR-TRACK`",
             );
         }
     }

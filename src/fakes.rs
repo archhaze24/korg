@@ -23,6 +23,9 @@ use rustfft::FftPlanner;
 use rustfft::num_complex::Complex;
 use serde::{Deserialize, Serialize};
 
+use crate::grid;
+pub use crate::grid::Codec;
+
 /// Audio skipped at the start (intros are often quiet) and the amount analyzed after it.
 const SKIP_SECONDS: u64 = 5;
 const ANALYZE_SECONDS: u64 = 60;
@@ -45,7 +48,7 @@ pub const UPSAMPLED_BELOW_HZ: f64 = 30_000.0;
 
 /// Bump whenever a change to [`analyze_flac`] changes its results, so the analyses cached by
 /// earlier versions are redone. Thresholds in [`Analysis::verdict`] need no bump.
-const ANALYSIS_VERSION: u32 = 2;
+const ANALYSIS_VERSION: u32 = 3;
 
 /// What the decoded audio looks like.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -59,12 +62,21 @@ pub struct Analysis {
     /// MD5 of the decoded audio from the FLAC header (hex), if the encoder stored one. It
     /// stays the same through retagging and renaming, so reviews are keyed by it.
     pub md5: Option<String>,
+    /// The lossy codec whose frame grid the audio carries, if any.
+    pub grid: Option<Codec>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Verdict {
-    /// Cut off like a lossy encoder does.
-    Lossy {
+    /// Carries the frame grid of a lossy codec: decoded from it. `cutoff` is set when it lies
+    /// where lower MP3 bitrates cut off.
+    Decoded {
+        codec: Codec,
+        cutoff: Option<f64>,
+    },
+    /// Cut off like a lossy encoder does, without a frame grid: a transcode resampled or
+    /// processed after decoding, or a genuine master low-passed that far. A weaker sign.
+    CutoffOnly {
         cutoff: f64,
     },
     /// Hi-res sample rate, but nothing above the CD range.
@@ -81,8 +93,12 @@ pub enum Verdict {
 
 impl Analysis {
     pub fn verdict(&self) -> Verdict {
+        let lossy_cutoff = self.cutoff.filter(|c| (LOSSY_ABOVE_HZ..LOSSY_BELOW_HZ).contains(c));
+        if let Some(codec) = self.grid {
+            return Verdict::Decoded { codec, cutoff: lossy_cutoff };
+        }
         match self.cutoff {
-            Some(cutoff) if (LOSSY_ABOVE_HZ..LOSSY_BELOW_HZ).contains(&cutoff) => Verdict::Lossy { cutoff },
+            Some(cutoff) if lossy_cutoff.is_some() => Verdict::CutoffOnly { cutoff },
             Some(cutoff) if self.sample_rate > 48_000 && (LOSSY_BELOW_HZ..UPSAMPLED_BELOW_HZ).contains(&cutoff) => {
                 Verdict::Upsampled { cutoff }
             }
@@ -191,6 +207,10 @@ pub fn analyze_flac(path: &Path) -> Result<Analysis> {
     let scale = (1.0 / f64::from(1u32 << (info.bits_per_sample - 1))) as f32;
     let mut spectrum = Spectrum::new(info.sample_rate, info.channels as usize);
     let mut frame = vec![0.0f32; info.channels as usize];
+    // Kept for the frame-grid scan: the left channel and the side signal (empty for mono).
+    let capacity = wanted.min(total) as usize;
+    let mut left = Vec::with_capacity(capacity);
+    let mut side = Vec::with_capacity(if info.channels > 1 { capacity } else { 0 });
     let (mut seen, mut used) = (0u64, 0u64);
     let mut bits_or = 0i32;
     let mut blocks = reader.blocks();
@@ -210,17 +230,24 @@ pub fn analyze_flac(path: &Path) -> Result<Analysis> {
                 bits_or |= sample;
                 *slot = sample as f32 * scale;
             }
+            left.push(frame[0]);
+            if frame.len() > 1 {
+                side.push((frame[0] - frame[1]) * 0.5);
+            }
             spectrum.push(&frame);
         }
         buffer = block.into_buffer();
     }
     let used_bits = if bits_or == 0 { info.bits_per_sample } else { info.bits_per_sample - bits_or.trailing_zeros() };
+    // The filterbanks assume the CD or DVD rate; hi-res files come from studios, not encoders.
+    let grid = if info.sample_rate <= 48_000 { grid::find(&left, &side) } else { None };
     Ok(Analysis {
         sample_rate: info.sample_rate,
         bits: info.bits_per_sample,
         used_bits,
         cutoff: cutoff_of(&spectrum.levels(), info.sample_rate),
         md5: md5_hex(&info.md5sum),
+        grid,
     })
 }
 
@@ -440,7 +467,8 @@ mod tests {
         std::fs::create_dir_all(&lib).unwrap();
         let (kept, gone, outside) = (lib.join("a.flac"), lib.join("b.flac"), other.join("c.flac"));
         std::fs::write(&kept, b"one").unwrap();
-        let analysis = Analysis { sample_rate: 44_100, bits: 16, used_bits: 16, cutoff: Some(16_000.0), md5: None };
+        let analysis =
+            Analysis { sample_rate: 44_100, bits: 16, used_bits: 16, cutoff: Some(16_000.0), md5: None, grid: None };
         let stamp = Stamp::of(&kept).unwrap();
         let mut cache = Cache::default();
         for path in [&kept, &gone, &outside] {
@@ -493,21 +521,28 @@ mod tests {
     #[test]
     fn upsampled_hi_res_is_found() {
         let cutoff = find_cutoff(&noise(3, 96_000, Some(22_050.0)), 96_000).expect("cutoff");
-        let analysis = Analysis { sample_rate: 96_000, bits: 24, used_bits: 24, cutoff: Some(cutoff), md5: None };
+        let analysis =
+            Analysis { sample_rate: 96_000, bits: 24, used_bits: 24, cutoff: Some(cutoff), md5: None, grid: None };
         assert!(matches!(analysis.verdict(), Verdict::Upsampled { .. }), "{analysis:?}");
     }
 
     #[test]
     fn verdicts() {
-        let base = Analysis { sample_rate: 44_100, bits: 16, used_bits: 16, cutoff: None, md5: None };
+        let base = Analysis { sample_rate: 44_100, bits: 16, used_bits: 16, cutoff: None, md5: None, grid: None };
         assert_eq!(base.verdict(), Verdict::Clean);
         let lossy = Analysis { cutoff: Some(16_000.0), ..base.clone() };
-        assert_eq!(lossy.verdict(), Verdict::Lossy { cutoff: 16_000.0 });
+        assert_eq!(lossy.verdict(), Verdict::CutoffOnly { cutoff: 16_000.0 });
+        let decoded = Analysis { grid: Some(Codec::Mp3), ..lossy.clone() };
+        assert_eq!(decoded.verdict(), Verdict::Decoded { codec: Codec::Mp3, cutoff: Some(16_000.0) });
+        // A frame grid counts whatever the cutoff: MP3 at 320 kbit/s cuts at 20 kHz.
+        let high = Analysis { grid: Some(Codec::Mp3), cutoff: Some(20_000.0), ..base.clone() };
+        assert_eq!(high.verdict(), Verdict::Decoded { codec: Codec::Mp3, cutoff: None });
         // A mastering low-pass near 20 kHz, and a dark track without treble.
         for cutoff in [20_200.0, 2_000.0] {
             assert_eq!(Analysis { cutoff: Some(cutoff), ..base.clone() }.verdict(), Verdict::Clean, "{cutoff}");
         }
-        let quiet_hi_res = Analysis { sample_rate: 96_000, bits: 24, used_bits: 24, cutoff: Some(2_000.0), md5: None };
+        let quiet_hi_res =
+            Analysis { sample_rate: 96_000, bits: 24, used_bits: 24, cutoff: Some(2_000.0), md5: None, grid: None };
         assert_eq!(quiet_hi_res.verdict(), Verdict::Clean);
         let padded = Analysis { bits: 24, used_bits: 16, ..base.clone() };
         assert_eq!(padded.verdict(), Verdict::Padded { used_bits: 16, bits: 24 });

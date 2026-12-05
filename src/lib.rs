@@ -11,6 +11,7 @@ pub mod encode;
 pub mod fakes;
 pub mod fsutil;
 pub mod gain;
+pub mod grid;
 pub mod lyrics;
 pub mod pipeline;
 pub mod tools;

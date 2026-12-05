@@ -63,11 +63,12 @@ A second korg started on the same folders stops with an error. Don't edit the so
 
 ## What the steps do
 
-**covers.** `cover.jpg`, `cover.jpeg`, `front.jpg` and `folder.jpg` (any case) become `cover.jpg`. A side over 2000 px
+**covers.** `cover.jpg`, `cover.jpeg`, `front.jpg` and `folder.jpg` (any case) become `cover.jpg`; a PNG saved
+under one of these names is converted to a real JPEG. A side over 2000 px
 or an EXIF rotation means resize and re-encode (quality 90, progressive); a file over 1.5 MiB is re-encoded only if
-that makes it 10% smaller. Everything else just loses its metadata (EXIF, comments), except the color profile. With several candidates in one folder, `cover.*` wins
-and the others (such as a `folder.jpg` left by Windows Media Player) stay as they are; without a `cover.*` the
-folder is reported and skipped.
+that makes it 10% smaller. Everything else just loses its metadata (EXIF, comments), except the color profile.
+With several candidates in one folder, `cover.*` wins and the others (such as a `folder.jpg` left by Windows Media
+Player) stay as they are; without a `cover.*` the folder is reported and skipped.
 
 **lyrics.** For each FLAC/MP3, LRCLIB is asked by title, artist, album and duration, then by title and artist only.
 A match needs the same title and artist (ignoring case and punctuation; the first credited artist is enough, so

@@ -70,21 +70,25 @@ pub fn process_cover(path: &Path, dry_run: bool) -> Result<CoverOutcome> {
     let target = path.with_file_name(TARGET_NAME);
     let raw = fs::read(path)?;
     let reader = ImageReader::open(path)?.with_guessed_format()?;
-    if reader.format() != Some(ImageFormat::Jpeg) {
-        bail!("Expected JPEG: {}", path.display());
-    }
+    // A PNG saved under a JPEG name (some downloaders do that) is converted.
+    let png = match reader.format() {
+        Some(ImageFormat::Jpeg) => false,
+        Some(ImageFormat::Png) => true,
+        _ => bail!("Expected JPEG: {}", path.display()),
+    };
     let mut decoder = reader.into_decoder()?;
     let (width, height) = decoder.dimensions();
     let orientation = decoder.orientation()?;
     let oversized = width.max(height) > MAX_SIDE;
     // Stripping drops the EXIF orientation, so a rotated image must be re-encoded upright.
     let rotated = orientation != Orientation::NoTransforms;
-    let cleaned = if oversized || rotated || raw.len() > MAX_BYTES {
+    let cleaned = if png || oversized || rotated || raw.len() > MAX_BYTES {
         let icc = rgb_profile(&mut decoder);
         let mut img = image::DynamicImage::from_decoder(decoder)?;
         img.apply_orientation(orientation);
-        let recompressed = recompress(img.to_rgb8(), icc.as_deref())?;
-        if oversized || rotated {
+        let rgb = if img.color().has_alpha() { on_white(&img.to_rgba8()) } else { img.to_rgb8() };
+        let recompressed = recompress(rgb, icc.as_deref())?;
+        if png || oversized || rotated {
             recompressed
         } else {
             // Heavy but small-sided file: re-encoding only pays off when it clearly shrinks.
@@ -448,6 +452,25 @@ mod tests {
         let path = dir.path().join("cover.jpg");
         fs::write(&path, b"\x89PNG\r\n\x1a\n not really a png").unwrap();
         assert!(process_cover(&path, false).is_err());
+        fs::write(&path, b"GIF89a").unwrap();
+        assert!(process_cover(&path, false).is_err());
+    }
+
+    #[test]
+    fn a_png_named_cover_jpg_becomes_a_jpeg_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Folder.jpg");
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::from(image::RgbImage::from_pixel(300, 200, image::Rgb([200, 10, 10])))
+            .write_to(&mut png, ImageFormat::Png)
+            .unwrap();
+        fs::write(&path, png.into_inner()).unwrap();
+        assert!(process_cover(&path, false).unwrap().changed);
+        let target = dir.path().join(TARGET_NAME);
+        assert_eq!(image::guess_format(&fs::read(&target).unwrap()).unwrap(), ImageFormat::Jpeg);
+        assert_eq!(image::image_dimensions(&target).unwrap(), (300, 200));
+        assert!(!path.exists());
+        assert!(!process_cover(&target, false).unwrap().changed);
     }
 
     #[test]

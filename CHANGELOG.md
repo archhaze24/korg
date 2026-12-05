@@ -25,6 +25,7 @@ tag as the GitHub release notes.
 
 ### Fixed
 
+- A PNG saved as `cover.jpg` (or under another cover name) is converted to a real JPEG instead of failing on every run.
 - Covers keep their color profile when cleaned or resized, so a cover in Display P3 or Adobe RGB is no longer shown with the wrong colors.
 - Without network, or with LRCLIB down, the lyrics step no longer spends several seconds of retries on every track (hours on a large library). After 5 failed lookups in a row it skips the remaining tracks with one error; the next run looks them up.
 - Albums with paths too long for rsgain are renamed to short names during the gain step and back afterwards, and all libraries share the record of those renames. Two runs on different libraries could therefore rename each other's albums back in the middle of a scan. Now a second run with the gain step stops at once, without changing anything, while another one is in it, and `korg restore-names` and `korg doctor` leave a running gain step alone.

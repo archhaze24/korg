@@ -67,34 +67,81 @@ const ISO_COMBINED: f64 = 0.1;
 /// How far a single region's dip must stand out to count on its own (two such regions must agree).
 const ISO_REGION: f64 = 1.0;
 
-/// Finds the frame grid of a lossy codec in 44.1 or 48 kHz audio: `left` is the left (or only)
-/// channel, `side` is (left - right) / 2, empty for mono. Both should hold the same tens of
-/// seconds of music; too little audio gives `None`.
-pub fn find(left: &[f32], side: &[f32]) -> Option<Codec> {
+/// How clearly one filterbank found a grid in a track: the dip of the combined curve (dB), how
+/// many of the four regions agree with it, and the largest number of regions that each show a
+/// clear dip (`ISO_REGION`) at the same offset. Kept for every track, so thresholds can be
+/// checked against a real library.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Strength {
+    pub iso: f32,
+    pub agree: u8,
+    pub strong: u8,
+}
+
+impl Strength {
+    fn of(found: &Found, modulo: usize) -> Self {
+        let strong = strong_agreeing(found, modulo);
+        Self { iso: found.iso as f32, agree: found.agree as u8, strong: strong as u8 }
+    }
+
+    /// Three of four regions agree with the combined dip and it stands out, or two regions each
+    /// show a clear dip at the same offset.
+    fn is_grid(&self) -> bool {
+        (self.agree >= 3 && f64::from(self.iso) >= ISO_COMBINED) || self.strong >= 2
+    }
+
+    fn stronger(self, other: Self) -> Self {
+        match (self.is_grid(), other.is_grid()) {
+            (true, false) => self,
+            (false, true) => other,
+            _ if other.iso > self.iso => other,
+            _ => self,
+        }
+    }
+}
+
+/// What the scans found in a track: the codec whose grid it carries, and the strength each
+/// filterbank saw (the stronger of the left and side signals).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Scan {
+    pub codec: Option<Codec>,
+    pub mp3: Strength,
+    pub kbd: Strength,
+    pub sine: Strength,
+    pub vorbis: Strength,
+}
+
+/// Looks for the frame grid of a lossy codec in 44.1 or 48 kHz audio: `left` is the left (or
+/// only) channel, `side` is (left - right) / 2, empty for mono. Both should hold the same tens
+/// of seconds of music; too little audio gives `None`.
+pub fn find(left: &[f32], side: &[f32]) -> Option<Scan> {
     let scanners = Scanners::get();
     let side_silent = side.iter().all(|s| s.abs() < 0.5 / 32768.0);
     let forms: &[&[f32]] = if side_silent { &[left] } else { &[left, side] };
+    let mut result = Scan::default();
     for form in forms {
-        if is_grid(&scan(form, MP3_NEED, MP3_PERIOD, |seg| scanners.mp3.curve(seg))?, MP3_PERIOD) {
-            return Some(Codec::Mp3);
-        }
-        // Each window also responds to the other codec's grid, so the strongest one names it.
-        let mut best: Option<(f64, Codec)> = None;
-        for (mdct, codec, modulo) in [
-            (&scanners.kbd, Codec::Aac, MDCT_PERIOD),
-            (&scanners.sine, Codec::Aac, MDCT_PERIOD),
-            (&scanners.vorbis, Codec::Vorbis, VORBIS_MODULO),
+        let mp3 = scan(form, MP3_NEED, MP3_PERIOD, |seg| scanners.mp3.curve(seg))?;
+        result.mp3 = result.mp3.stronger(Strength::of(&mp3, MP3_PERIOD));
+        for (mdct, slot, modulo) in [
+            (&scanners.kbd, &mut result.kbd, MDCT_PERIOD),
+            (&scanners.sine, &mut result.sine, MDCT_PERIOD),
+            (&scanners.vorbis, &mut result.vorbis, VORBIS_MODULO),
         ] {
             let found = scan(form, MDCT_NEED, MDCT_PERIOD, |seg| mdct.curve(seg))?;
-            if is_grid(&found, modulo) && best.is_none_or(|(iso, _)| found.iso > iso) {
-                best = Some((found.iso, codec));
-            }
-        }
-        if let Some((_, codec)) = best {
-            return Some(codec);
+            *slot = slot.stronger(Strength::of(&found, modulo));
         }
     }
-    None
+    // Each MDCT window also responds to the other codec's grid, so the strongest one names it.
+    result.codec = if result.mp3.is_grid() {
+        Some(Codec::Mp3)
+    } else {
+        [(result.kbd, Codec::Aac), (result.sine, Codec::Aac), (result.vorbis, Codec::Vorbis)]
+            .into_iter()
+            .filter(|(s, _)| s.is_grid())
+            .max_by(|a, b| a.0.iso.total_cmp(&b.0.iso))
+            .map(|(_, codec)| codec)
+    };
+    Some(result)
 }
 
 /// The filterbanks, built once: their noise floors are measured at startup.
@@ -500,15 +547,12 @@ fn scan(signal: &[f32], need: usize, period: usize, curve: impl Fn(&[f32]) -> Ve
     Some(Found { iso, agree, regions: regions_found })
 }
 
-/// Three of four regions agree with the combined dip and it stands out, or two regions each
-/// show a clear dip at the same offset modulo `modulo`.
-fn is_grid(found: &Found, modulo: usize) -> bool {
-    if found.agree >= 3 && found.iso >= ISO_COMBINED {
-        return true;
-    }
+/// The largest number of regions that each show a clear dip (`ISO_REGION`) within one sample of
+/// the same offset modulo `modulo`.
+fn strong_agreeing(found: &Found, modulo: usize) -> usize {
     let strong: Vec<usize> =
         found.regions.iter().filter(|(_, iso)| *iso >= ISO_REGION).map(|(o, _)| o % modulo).collect();
-    strong.iter().any(|o| strong.iter().filter(|s| distance(**s, *o, modulo) <= 1).count() >= 2)
+    strong.iter().map(|o| strong.iter().filter(|s| distance(**s, *o, modulo) <= 1).count()).max().unwrap_or(0)
 }
 
 /// Synthesis window D of the MPEG-1 Layer III filterbank (ISO/IEC 11172-3, table B.3); the
@@ -672,6 +716,7 @@ mod tests {
         planner.plan_fft_inverse(len).process(&mut spectrum);
         let peak = spectrum.iter().map(|c| c.re.abs()).fold(0.0, f32::max);
         let audio: Vec<f32> = spectrum.iter().map(|c| (c.re / peak * 0.5 * 32768.0).round() / 32768.0).collect();
-        assert_eq!(find(&audio, &[]), None);
+        let scan = find(&audio, &[]).expect("long enough");
+        assert_eq!(scan.codec, None, "{scan:?}");
     }
 }

@@ -24,6 +24,7 @@ use crate::encode::Encoder;
 use crate::fakes;
 use crate::fsutil::{atomic_write, lock_libraries, overlaps, resolve_path};
 use crate::gain;
+use crate::grid;
 use crate::lyrics::{self, LyricsApi, MissCache, Status};
 use crate::tools;
 use crate::ui::Ui;
@@ -459,7 +460,18 @@ impl<'a> Pipeline<'a> {
                         cache.insert(track, stamp, analysis.clone());
                     }
                     let cutoff = analysis.cutoff.map_or("none".to_string(), |c| format!("{:.1} kHz", c / 1000.0));
-                    let grid = analysis.grid.map_or("none", |c| c.name());
+                    let mut grid = analysis.grid.map_or("none", |c| c.name()).to_string();
+                    if let Some(e) = analysis.evidence {
+                        // Per filterbank: dip in dB, regions agreeing with it, regions with a clear dip of their own.
+                        let s = |name: &str, s: grid::Strength| format!("{name} {:.2} {}/{}", s.iso, s.agree, s.strong);
+                        grid += &format!(
+                            " [{}; {}; {}; {}]",
+                            s("mp3", e.mp3),
+                            s("kbd", e.kbd),
+                            s("sine", e.sine),
+                            s("vorbis", e.vorbis)
+                        );
+                    }
                     self.ui.detail(format!(
                         "{}: {} Hz, {} of {} bits used, cutoff {cutoff}, frame grid {grid}",
                         rel(source, track),

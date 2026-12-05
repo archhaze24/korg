@@ -48,7 +48,7 @@ pub const UPSAMPLED_BELOW_HZ: f64 = 30_000.0;
 
 /// Bump whenever a change to [`analyze_flac`] changes its results, so the analyses cached by
 /// earlier versions are redone. Thresholds in [`Analysis::verdict`] need no bump.
-const ANALYSIS_VERSION: u32 = 3;
+const ANALYSIS_VERSION: u32 = 4;
 
 /// What the decoded audio looks like.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -64,6 +64,8 @@ pub struct Analysis {
     pub md5: Option<String>,
     /// The lossy codec whose frame grid the audio carries, if any.
     pub grid: Option<Codec>,
+    /// How strongly each filterbank saw a grid (also when none counts), for `-v`.
+    pub evidence: Option<grid::Scan>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -240,7 +242,8 @@ pub fn analyze_flac(path: &Path) -> Result<Analysis> {
     }
     let used_bits = if bits_or == 0 { info.bits_per_sample } else { info.bits_per_sample - bits_or.trailing_zeros() };
     // The filterbanks assume the CD or DVD rate; hi-res files come from studios, not encoders.
-    let grid = if info.sample_rate <= 48_000 { grid::find(&left, &side) } else { None };
+    let evidence = if info.sample_rate <= 48_000 { grid::find(&left, &side) } else { None };
+    let grid = evidence.and_then(|e| e.codec);
     Ok(Analysis {
         sample_rate: info.sample_rate,
         bits: info.bits_per_sample,
@@ -248,6 +251,7 @@ pub fn analyze_flac(path: &Path) -> Result<Analysis> {
         cutoff: cutoff_of(&spectrum.levels(), info.sample_rate),
         md5: md5_hex(&info.md5sum),
         grid,
+        evidence,
     })
 }
 
@@ -467,8 +471,15 @@ mod tests {
         std::fs::create_dir_all(&lib).unwrap();
         let (kept, gone, outside) = (lib.join("a.flac"), lib.join("b.flac"), other.join("c.flac"));
         std::fs::write(&kept, b"one").unwrap();
-        let analysis =
-            Analysis { sample_rate: 44_100, bits: 16, used_bits: 16, cutoff: Some(16_000.0), md5: None, grid: None };
+        let analysis = Analysis {
+            sample_rate: 44_100,
+            bits: 16,
+            used_bits: 16,
+            cutoff: Some(16_000.0),
+            md5: None,
+            grid: None,
+            evidence: None,
+        };
         let stamp = Stamp::of(&kept).unwrap();
         let mut cache = Cache::default();
         for path in [&kept, &gone, &outside] {
@@ -521,14 +532,29 @@ mod tests {
     #[test]
     fn upsampled_hi_res_is_found() {
         let cutoff = find_cutoff(&noise(3, 96_000, Some(22_050.0)), 96_000).expect("cutoff");
-        let analysis =
-            Analysis { sample_rate: 96_000, bits: 24, used_bits: 24, cutoff: Some(cutoff), md5: None, grid: None };
+        let analysis = Analysis {
+            sample_rate: 96_000,
+            bits: 24,
+            used_bits: 24,
+            cutoff: Some(cutoff),
+            md5: None,
+            grid: None,
+            evidence: None,
+        };
         assert!(matches!(analysis.verdict(), Verdict::Upsampled { .. }), "{analysis:?}");
     }
 
     #[test]
     fn verdicts() {
-        let base = Analysis { sample_rate: 44_100, bits: 16, used_bits: 16, cutoff: None, md5: None, grid: None };
+        let base = Analysis {
+            sample_rate: 44_100,
+            bits: 16,
+            used_bits: 16,
+            cutoff: None,
+            md5: None,
+            grid: None,
+            evidence: None,
+        };
         assert_eq!(base.verdict(), Verdict::Clean);
         let lossy = Analysis { cutoff: Some(16_000.0), ..base.clone() };
         assert_eq!(lossy.verdict(), Verdict::CutoffOnly { cutoff: 16_000.0 });
@@ -541,8 +567,15 @@ mod tests {
         for cutoff in [20_200.0, 2_000.0] {
             assert_eq!(Analysis { cutoff: Some(cutoff), ..base.clone() }.verdict(), Verdict::Clean, "{cutoff}");
         }
-        let quiet_hi_res =
-            Analysis { sample_rate: 96_000, bits: 24, used_bits: 24, cutoff: Some(2_000.0), md5: None, grid: None };
+        let quiet_hi_res = Analysis {
+            sample_rate: 96_000,
+            bits: 24,
+            used_bits: 24,
+            cutoff: Some(2_000.0),
+            md5: None,
+            grid: None,
+            evidence: None,
+        };
         assert_eq!(quiet_hi_res.verdict(), Verdict::Clean);
         let padded = Analysis { bits: 24, used_bits: 16, ..base.clone() };
         assert_eq!(padded.verdict(), Verdict::Padded { used_bits: 16, bits: 24 });

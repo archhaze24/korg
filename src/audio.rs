@@ -83,13 +83,19 @@ pub fn strip_flac_gain_tags(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Comments as they should match between a FLAC and its Opus file: no gain or encoder tags,
-/// keys in upper case, sorted.
+/// Pictures stored as comments by some taggers. In an Opus file they are read as pictures,
+/// not comments, so they are neither compared nor copied.
+fn is_picture_comment(key: &str) -> bool {
+    key.eq_ignore_ascii_case("metadata_block_picture") || key.eq_ignore_ascii_case("coverart")
+}
+
+/// Comments as they should match between a FLAC and its Opus file: no gain, encoder or
+/// picture tags, keys in upper case, sorted.
 fn comparable(tag: Option<&VorbisComments>) -> Vec<(String, String)> {
     let mut items: Vec<(String, String)> = tag
         .into_iter()
         .flat_map(|tag| tag.items())
-        .filter(|(key, _)| !is_encoder_tag(key))
+        .filter(|(key, _)| !is_encoder_tag(key) && !is_picture_comment(key))
         .map(|(key, value)| (key.to_ascii_uppercase(), value.to_string()))
         .collect();
     items.sort();
@@ -134,7 +140,7 @@ pub fn sync_opus_tags(flac: &Path, opus: &Path) -> Result<()> {
     let tag = target.vorbis_comments_mut();
     let gain: Vec<(String, String)> = tag.take_items().filter(|(key, _)| is_gain_tag(key)).collect();
     if let Some(comments) = source.vorbis_comments() {
-        for (key, value) in comments.items().filter(|(key, _)| !is_gain_tag(key)) {
+        for (key, value) in comments.items().filter(|(key, _)| !is_gain_tag(key) && !is_picture_comment(key)) {
             tag.push(key.to_string(), value.to_string());
         }
     }
@@ -208,6 +214,21 @@ mod tests {
         assert!(is_gain_tag("R128_TRACK_GAIN"));
         assert!(!is_gain_tag("ARTIST"));
         assert!(!is_gain_tag("MY_REPLAYGAIN_NOTE"));
+    }
+
+    #[test]
+    fn comparison_ignores_gain_encoder_and_picture_comments() {
+        let mut flac = VorbisComments::new();
+        let mut opus = VorbisComments::new();
+        for (k, v) in [("title", "A"), ("REPLAYGAIN_TRACK_GAIN", "1"), ("METADATA_BLOCK_PICTURE", "AAAA")] {
+            flac.push(k.to_string(), v.to_string());
+        }
+        for (k, v) in [("TITLE", "A"), ("R128_TRACK_GAIN", "2"), ("ENCODER", "x")] {
+            opus.push(k.to_string(), v.to_string());
+        }
+        assert_eq!(comparable(Some(&flac)), comparable(Some(&opus)));
+        opus.push("ARTIST".to_string(), "B".to_string());
+        assert_ne!(comparable(Some(&flac)), comparable(Some(&opus)));
     }
 
     #[test]

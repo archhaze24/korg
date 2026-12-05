@@ -57,7 +57,8 @@ pub fn check_album(source: &Path, dest: &Path, relative: &Path, tracks: &[&PathB
         if !target.is_file() {
             found.missing.push(track.to_path_buf());
         } else if is_mp3(track) {
-            if modified(track)? > modified(&target)? {
+            // FAT and exFAT, common on phones and SD cards, store times in 2 s steps.
+            if modified(track)? > modified(&target)? + MTIME_SLACK {
                 found.retagged.push(track.to_path_buf());
             }
         } else {
@@ -79,6 +80,9 @@ pub fn check_album(source: &Path, dest: &Path, relative: &Path, tracks: &[&PathB
     found.extra.sort();
     Ok(found)
 }
+
+/// How much newer a source MP3 must be than its copy to count as changed.
+const MTIME_SLACK: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn modified(path: &Path) -> Result<std::time::SystemTime> {
     fs::metadata(path).and_then(|m| m.modified()).with_context(|| format!("read {}", path.display()))
@@ -210,9 +214,18 @@ mod tests {
         fs::create_dir_all(source.join("a")).unwrap();
         fs::create_dir_all(dest.join("a")).unwrap();
         let track = source.join("a/01.mp3");
-        fs::write(dest.join("a/01.mp3"), "old").unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        let copy = dest.join("a/01.mp3");
+        fs::write(&copy, "old").unwrap();
         fs::write(&track, "new").unwrap();
+        let set = |path: &Path, ago: u64| {
+            let when = std::time::SystemTime::now() - std::time::Duration::from_secs(ago);
+            fs::File::options().write(true).open(path).unwrap().set_modified(when).unwrap();
+        };
+        // Within the 2 s a FAT file system may round to: unchanged.
+        set(&copy, 11);
+        set(&track, 10);
+        assert!(check_album(&source, &dest, Path::new("a"), &[&track]).unwrap().retagged.is_empty());
+        set(&copy, 60);
         let found = check_album(&source, &dest, Path::new("a"), &[&track]).unwrap();
         assert_eq!(found.retagged, [track]);
     }

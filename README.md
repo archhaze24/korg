@@ -64,8 +64,8 @@ A second korg started on the same folders stops with an error. Don't edit the so
 ## What the steps do
 
 **covers.** `cover.jpg`, `cover.jpeg`, `front.jpg` and `folder.jpg` (any case) become `cover.jpg`. A side over 2000 px
-or an EXIF rotation means resize and re-encode (quality 90, progressive); a heavy file is re-encoded only if that
-saves 10% or more. Everything else just loses its metadata. With several candidates in one folder, `cover.*` wins
+or an EXIF rotation means resize and re-encode (quality 90, progressive); a file over 1.5 MiB is re-encoded only if
+that makes it 10% smaller. Everything else just loses its metadata (EXIF, comments), except the color profile. With several candidates in one folder, `cover.*` wins
 and the others (such as a `folder.jpg` left by Windows Media Player) stay as they are; without a `cover.*` the
 folder is reported and skipped.
 
@@ -79,10 +79,10 @@ stay fast but still pick up lyrics added later.
 
 **encode.** Albums run one after another, tracks inside an album in parallel. Tags and artwork are kept; ReplayGain
 and encoder tags are dropped, embedded artwork that is too big is shrunk in the Opus file by the rules for
-`cover.jpg`, embedded PNG artwork always becomes a JPEG, and the FLAC is never modified. A duration that differs by more than 0.1 s is an
-error (`--allow-duration-mismatch` makes it a warning). The destination mirrors the source folder layout. An album
-is skipped if its folder already exists in the destination, nothing else is checked: delete the folder to redo it.
-The exception is an album that was not finished (Ctrl+C, a crash or a failed track): its folder holds a
+`cover.jpg`, embedded PNG artwork always becomes a JPEG, and the FLAC is never modified. A duration that differs
+by more than 0.1 s is an error (`--allow-duration-mismatch` makes it a warning). The destination mirrors the
+source folder layout. An album is skipped if its folder already exists in the destination, nothing else is
+checked: delete the folder to redo it. The exception is an album that was not finished (Ctrl+C, a crash or a failed track): its folder holds a
 `.korg-incomplete` file, the next run encodes only its missing tracks, and `--dry-run` lists such albums. Covers,
 `.lrc` and `booklet.pdf` are copied for every album, skipped ones too; other files are not copied.
 

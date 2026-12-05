@@ -80,9 +80,10 @@ pub fn process_cover(path: &Path, dry_run: bool) -> Result<CoverOutcome> {
     // Stripping drops the EXIF orientation, so a rotated image must be re-encoded upright.
     let rotated = orientation != Orientation::NoTransforms;
     let cleaned = if oversized || rotated || raw.len() > MAX_BYTES {
+        let icc = rgb_profile(&mut decoder);
         let mut img = image::DynamicImage::from_decoder(decoder)?;
         img.apply_orientation(orientation);
-        let recompressed = recompress(img.to_rgb8())?;
+        let recompressed = recompress(img.to_rgb8(), icc.as_deref())?;
         if oversized || rotated {
             recompressed
         } else {
@@ -135,10 +136,11 @@ pub fn shrink_picture(data: &[u8]) -> Result<Option<Vec<u8>>> {
         return Ok(None);
     }
     let orientation = decoder.orientation()?;
+    let icc = rgb_profile(&mut decoder);
     let mut img = image::DynamicImage::from_decoder(decoder)?;
     img.apply_orientation(orientation);
     let rgb = if img.color().has_alpha() { on_white(&img.to_rgba8()) } else { img.to_rgb8() };
-    let recompressed = recompress(rgb)?;
+    let recompressed = recompress(rgb, icc.as_deref())?;
     Ok((png || oversized || recompressed.len() * 10 <= data.len() * 9).then_some(recompressed))
 }
 
@@ -159,7 +161,16 @@ fn entry_exists(path: &Path) -> bool {
     fs::read_dir(parent).is_ok_and(|mut dir| dir.any(|e| e.is_ok_and(|e| e.file_name() == name)))
 }
 
-fn recompress(rgb: image::RgbImage) -> Result<Vec<u8>> {
+/// Identifier at the start of an APP2 segment that holds (part of) an ICC profile.
+const ICC_MARKER: &[u8] = b"ICC_PROFILE\0";
+
+/// The source's color profile, if it describes RGB data: the re-encoded picture is always
+/// RGB, so a CMYK or gray profile would be wrong for it.
+fn rgb_profile(decoder: &mut impl ImageDecoder) -> Option<Vec<u8>> {
+    decoder.icc_profile().ok().flatten().filter(|icc| icc.get(16..20) == Some(b"RGB "))
+}
+
+fn recompress(rgb: image::RgbImage, icc: Option<&[u8]>) -> Result<Vec<u8>> {
     let (width, height) = rgb.dimensions();
     let longest = width.max(height);
     let rgb = if longest > MAX_SIDE {
@@ -175,6 +186,9 @@ fn recompress(rgb: image::RgbImage) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut encoder = jpeg_encoder::Encoder::new(&mut out, QUALITY);
     encoder.set_progressive(true);
+    if let Some(icc) = icc {
+        encoder.add_icc_profile(icc)?;
+    }
     encoder.encode(rgb.as_raw(), u16::try_from(width)?, u16::try_from(height)?, jpeg_encoder::ColorType::Rgb)?;
     Ok(out)
 }
@@ -182,7 +196,8 @@ fn recompress(rgb: image::RgbImage) -> Result<Vec<u8>> {
 /// Drops APP1..APP15 and COM segments without touching the coded image data.
 ///
 /// APP0 (JFIF) stays, and so does Adobe APP14, which CMYK/YCCK images need to be
-/// decoded correctly. Every scan is walked, so progressive files work too.
+/// decoded correctly, and the ICC color profile (APP2 `ICC_PROFILE`): without it a cover
+/// in Display P3 or Adobe RGB is shown with the wrong colors. Every scan is walked, so progressive files work too.
 pub fn strip_jpeg_metadata(data: &[u8]) -> Result<Vec<u8>> {
     if data.get(..2) != Some(&[0xFF, 0xD8]) {
         bail!("Not a JPEG");
@@ -213,7 +228,8 @@ pub fn strip_jpeg_metadata(data: &[u8]) -> Result<Vec<u8>> {
             bail!("Invalid JPEG segment");
         }
         let end = pos + length;
-        let metadata = ((0xE1..=0xEF).contains(&marker) || marker == 0xFE) && marker != 0xEE;
+        let icc = marker == 0xE2 && data[pos + 2..end].starts_with(ICC_MARKER);
+        let metadata = ((0xE1..=0xEF).contains(&marker) || marker == 0xFE) && marker != 0xEE && !icc;
         if !metadata {
             out.extend_from_slice(&data[start..end]);
         }
@@ -266,6 +282,48 @@ mod tests {
         let before = image::load_from_memory(&dirty).unwrap();
         let after = image::load_from_memory(&stripped).unwrap();
         assert_eq!(before.as_bytes(), after.as_bytes());
+    }
+
+    /// A minimal ICC profile header for `space` ("RGB " or "CMYK"): enough to be told apart.
+    fn profile(space: &[u8; 4]) -> Vec<u8> {
+        let mut icc = vec![0u8; 128];
+        icc[16..20].copy_from_slice(space);
+        icc
+    }
+
+    /// Inserts an APP2 ICC segment right after SOI.
+    fn with_icc(data: &[u8], icc: &[u8]) -> Vec<u8> {
+        let mut payload = ICC_MARKER.to_vec();
+        payload.extend_from_slice(&[1, 1]);
+        payload.extend_from_slice(icc);
+        let mut out = data[..2].to_vec();
+        out.extend_from_slice(&[0xFF, 0xE2]);
+        out.extend_from_slice(&u16::try_from(payload.len() + 2).unwrap().to_be_bytes());
+        out.extend_from_slice(&payload);
+        out.extend_from_slice(&data[2..]);
+        out
+    }
+
+    fn icc_of(data: &[u8]) -> Option<Vec<u8>> {
+        let mut decoder =
+            ImageReader::new(std::io::Cursor::new(data)).with_guessed_format().ok()?.into_decoder().ok()?;
+        decoder.icc_profile().ok().flatten()
+    }
+
+    #[test]
+    fn color_profiles_survive_cleaning_and_resizing() {
+        let rgb = profile(b"RGB ");
+        let small = with_metadata(&with_icc(&jpeg(100, 100), &rgb));
+        let stripped = strip_jpeg_metadata(&small).unwrap();
+        assert!(stripped.len() < small.len());
+        assert_eq!(icc_of(&stripped), Some(rgb.clone()));
+
+        let big = with_icc(&jpeg(2400, 1000), &rgb);
+        let resized = shrink_picture(&big).unwrap().expect("resized");
+        assert_eq!(icc_of(&resized), Some(rgb));
+        // A CMYK profile would be wrong for the RGB result, so it is left out.
+        let cmyk = with_icc(&jpeg(2400, 1000), &profile(b"CMYK"));
+        assert_eq!(icc_of(&shrink_picture(&cmyk).unwrap().expect("resized")), None);
     }
 
     #[test]

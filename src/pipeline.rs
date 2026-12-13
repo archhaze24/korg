@@ -125,7 +125,7 @@ impl<'a> Pipeline<'a> {
     }
 
     fn cancelled(&self) -> bool {
-        self.cancel.load(Ordering::SeqCst)
+        self.cancel.load(Ordering::SeqCst) || self.ui.cancelled()
     }
 
     fn fail(&self, stage: &str, path: &Path, err: impl std::fmt::Display) {
@@ -753,10 +753,11 @@ impl<'a> Pipeline<'a> {
         if counts.skipped_albums > 0 {
             self.ui.info(format!("{} albums skipped: destination folder exists", counts.skipped_albums));
         }
+        let total: usize = todo.iter().map(|(_, _, pending, _)| pending.len()).sum();
+        self.ui.event("plan", format!("{} albums, {total} tracks", todo.len()));
         if opts.dry_run {
             return affected;
         }
-        let total: usize = todo.iter().map(|(_, _, pending, _)| pending.len()).sum();
         let Some(encoder) = encoder else { return affected };
         let pool = match rayon::ThreadPoolBuilder::new().num_threads(opts.jobs).build() {
             Ok(pool) => pool,
@@ -771,6 +772,7 @@ impl<'a> Pipeline<'a> {
                 break;
             }
             let label = rel_or_root(&relative);
+            self.ui.event("album", &label);
             bar.set_message(label.clone());
             let marker = dest.join(&relative).join(INCOMPLETE_MARKER);
             if state == AlbumState::Incomplete
@@ -810,6 +812,7 @@ impl<'a> Pipeline<'a> {
                         let target = target_for(source, dest, track);
                         let result = encoder.encode(track, &target);
                         bar.inc(1);
+                        self.ui.event("progress", format!("Encoding {}/{total}", bar.position()));
                         Some(result)
                     })
                     .collect()
@@ -913,7 +916,7 @@ impl<'a> Pipeline<'a> {
                 break;
             }
             self.ui.info(format!("rsgain {}", args.join(" ")));
-            match self.ui.suspend(|| gain::run_rsgain(rsgain, args)) {
+            match self.ui.suspend(|| gain::run_scan(rsgain, args, self.ui.job.is_some())) {
                 Ok(()) => self.ui.ok(format!("ReplayGain done: {}", root.display())),
                 // Ctrl+C reaches rsgain too: a scan it stopped is not a failure.
                 Err(_) if self.cancelled() => {}

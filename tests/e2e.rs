@@ -119,6 +119,52 @@ struct Fixture {
     dest: PathBuf,
 }
 
+#[test]
+fn machine_preview_and_album_lookup_are_read_only_with_existing_lyrics() {
+    if !tools_available() {
+        return;
+    }
+    let f = Fixture::new();
+    let before = Fixture::snapshot(&f.source);
+    let job = f.root.path().join("job");
+    let output = f.korg(&["--machine-v1", job.to_str().unwrap(), "run", "--dry-run"]);
+    assert!(output.status.success());
+    let events: Vec<serde_json::Value> =
+        String::from_utf8(output.stdout).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert!(events.iter().any(|e| e["event"] == "plan" && e["version"] == 1));
+    assert_eq!(events.last().unwrap()["status"], "done");
+    let fetch = || {
+        Command::new(env!("CARGO_BIN_EXE_korg"))
+            .env("XDG_STATE_HOME", f.root.path().join("state"))
+            .arg("--machine-v1")
+            .arg(&job)
+            .args(["fetch", "--root"])
+            .arg(&f.source)
+            .args([
+                "--title",
+                "First",
+                "--artist",
+                "Test Artist",
+                "--album",
+                "Test Album",
+                "--duration-ms",
+                "3000",
+                "--whole-album",
+            ])
+            .output()
+            .unwrap()
+    };
+    let out = fetch();
+    assert!(out.status.success());
+    assert!(String::from_utf8(out.stdout).unwrap().contains("2 kept"));
+    assert_eq!(Fixture::snapshot(&f.source), before);
+    let track = f.source.join("Test Artist/2001 - Test Album/01. First.flac");
+    fs::copy(&track, track.with_file_name("duplicate.flac")).unwrap();
+    let out = fetch();
+    assert!(!out.status.success());
+    assert!(String::from_utf8(out.stdout).unwrap().contains("Ambiguous"));
+}
+
 impl Fixture {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();

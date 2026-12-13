@@ -9,6 +9,7 @@ use console::{Emoji, Term, style};
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 
 pub struct Ui {
+    pub(crate) job: Option<crate::machine::Job>,
     multi: MultiProgress,
     tty: bool,
     verbose: bool,
@@ -18,7 +19,30 @@ impl Ui {
     pub fn new(verbose: bool) -> Self {
         let tty = Term::stderr().is_term();
         let multi = MultiProgress::with_draw_target(ProgressDrawTarget::stderr_with_hz(15));
-        Self { multi, tty, verbose }
+        Self { multi, tty, verbose, job: None }
+    }
+
+    pub(crate) fn with_job(verbose: bool, dir: Option<&std::path::Path>) -> anyhow::Result<Self> {
+        let mut ui = Self::new(verbose);
+        ui.job = dir.map(crate::machine::Job::start).transpose()?;
+        Ok(ui)
+    }
+
+    pub(crate) fn cancelled(&self) -> bool {
+        self.job.as_ref().is_some_and(crate::machine::Job::cancelled)
+    }
+
+    pub(crate) fn event(&self, kind: &str, message: impl AsRef<str>) {
+        if let Some(job) = &self.job {
+            job.event(kind, message.as_ref());
+        }
+    }
+
+    pub(crate) fn finish(&self, result: &anyhow::Result<std::process::ExitCode>) -> anyhow::Result<()> {
+        if let Some(job) = &self.job {
+            job.finish(result)?;
+        }
+        Ok(())
     }
 
     pub fn verbose(&self) -> bool {
@@ -34,14 +58,17 @@ impl Ui {
     }
 
     pub fn step(&self, number: usize, total: usize, title: &str) {
+        self.event("stage", format!("{number}/{total} {title}"));
         self.emit(format!("\n{} {}", style(format!("[{number}/{total}]")).cyan().bold(), style(title).bold()));
     }
 
     pub fn ok(&self, message: impl AsRef<str>) {
+        self.event("result", &message);
         self.emit(format!("  {} {}", style(Emoji("✔", "+")).green(), message.as_ref()));
     }
 
     pub fn warn(&self, message: impl AsRef<str>) {
+        self.event("warning", &message);
         self.emit(format!("  {} {}", style(Emoji("▲", "!")).yellow(), message.as_ref()));
     }
 
@@ -61,11 +88,13 @@ impl Ui {
     }
 
     pub fn error(&self, message: impl AsRef<str>) {
+        self.event("error", &message);
         self.emit(format!("  {} {}", style(Emoji("✘", "x")).red().bold(), message.as_ref()));
     }
 
     /// Neutral status line.
     pub fn info(&self, message: impl AsRef<str>) {
+        self.event("info", &message);
         self.emit(format!("  {} {}", style(Emoji("•", "-")).dim(), style(message.as_ref()).dim()));
     }
 

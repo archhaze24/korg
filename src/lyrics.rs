@@ -166,7 +166,7 @@ fn matches(item: &Value, track: &TrackInfo, require_album: bool) -> bool {
 }
 
 /// Picks the best synced lyrics for `track`, or `None`.
-fn find_record(track: &TrackInfo, api: &dyn LyricsApi) -> Result<Option<String>> {
+pub(crate) fn find_record(track: &TrackInfo, api: &dyn LyricsApi) -> Result<Option<String>> {
     let exact = api.get(track)?;
     if let Some(record) = exact.filter(|r| matches(r, track, true)) {
         return Ok(Some(field(&record, "syncedLyrics").to_string()));

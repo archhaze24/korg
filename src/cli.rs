@@ -19,6 +19,9 @@ use crate::ui::Ui;
 #[derive(Parser)]
 #[command(name = "korg", version, about = "Kirby's music organizer: covers, synced lyrics, FLAC -> Opus, ReplayGain")]
 pub struct Cli {
+    /// Publish v1 JSON progress and accept cancellation in a private job directory
+    #[arg(long, value_name = "DIR")]
+    pub machine_v1: Option<PathBuf>,
     /// Print every file that is checked, not only changes
     #[arg(short, long, global = true)]
     pub verbose: bool,
@@ -29,6 +32,8 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// Fetch missing synced lyrics for a tagged track or its album
+    Fetch(crate::fetch::Fetch),
     /// Run all steps: covers, lyrics, encode, ReplayGain
     Run(RunArgs),
     /// Step 1 only: clean and resize cover.jpg files in the source library
@@ -195,13 +200,20 @@ fn steps_for(command: &Command) -> Option<Steps> {
         Command::Gain(_) => only(|s| s.gain = true),
         Command::Check(_) => only(|s| s.check = true),
         Command::Fakes(_) => only(|s| s.fakes = true),
-        Command::RestoreNames | Command::Doctor(_) => None,
+        Command::RestoreNames | Command::Doctor(_) | Command::Fetch(_) => None,
     }
 }
 
 pub fn execute(cli: Cli) -> Result<ExitCode> {
-    let ui = Ui::new(cli.verbose);
-    match cli.command {
+    let ui = Ui::with_job(cli.verbose, cli.machine_v1.as_deref())?;
+    let result = execute_command(&ui, cli.command);
+    ui.finish(&result)?;
+    result
+}
+
+fn execute_command(ui: &Ui, command: Command) -> Result<ExitCode> {
+    match command {
+        Command::Fetch(args) => crate::fetch::run(args, ui, &Lrclib::new(crate::lyrics::DEFAULT_TIMEOUT)),
         Command::RestoreNames => {
             let journal = gain::journal_path();
             let Some(_lock) = gain::lock_journal(&journal)? else {
@@ -217,7 +229,7 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Doctor(tools) => Ok(if tools::doctor(&ui, tools.opusenc.as_deref(), tools.rsgain.as_deref()) {
+        Command::Doctor(tools) => Ok(if tools::doctor(ui, tools.opusenc.as_deref(), tools.rsgain.as_deref()) {
             ExitCode::SUCCESS
         } else {
             ExitCode::FAILURE
@@ -226,7 +238,7 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
             let real = !args.mark_ok.is_empty();
             let targets = if real { args.mark_ok } else { args.unmark };
             let marks = gain::journal_path().with_file_name("fakes-ok.json");
-            mark_fakes(&ui, &args.common.source, &targets, real, &marks)?;
+            mark_fakes(ui, &args.common.source, &targets, real, &marks)?;
             Ok(ExitCode::SUCCESS)
         }
         command => {
@@ -236,14 +248,14 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
                 Command::Check(args) => (args.common, args.fix),
                 Command::Fakes(args) => (args.common, false),
                 Command::Covers(c) | Command::Lyrics(c) | Command::Encode(c) | Command::Gain(c) => (c, false),
-                Command::RestoreNames | Command::Doctor(_) => unreachable!(),
+                Command::RestoreNames | Command::Doctor(_) | Command::Fetch(_) => unreachable!(),
             };
             let cancel = Arc::new(AtomicBool::new(false));
             let flag = Arc::clone(&cancel);
             // Only raise a flag: the pipeline restores renamed folders before exiting.
             ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst))?;
             let api = Lrclib::new(Duration::from_secs(common.lyrics_timeout.max(1)));
-            let pipeline = Pipeline::new(&ui, &cancel, &api, gain::journal_path());
+            let pipeline = Pipeline::new(ui, &cancel, &api, gain::journal_path());
             let outcome = pipeline.run(&options(common, steps, fix))?;
             Ok(match outcome {
                 Outcome::Clean => ExitCode::SUCCESS,

@@ -129,7 +129,15 @@ pub fn rsgain_commands(source: &Path, dest: &Path, rescan: bool) -> [Vec<String>
 
 /// Runs one `rsgain` scan with its output going straight to the terminal.
 pub fn run_rsgain(rsgain: &Path, args: &[String]) -> Result<()> {
-    let status = Command::new(rsgain).args(args).status().with_context(|| format!("start {}", rsgain.display()))?;
+    run_scan(rsgain, args, false)
+}
+
+pub(crate) fn run_scan(rsgain: &Path, args: &[String], machine: bool) -> Result<()> {
+    let mut command = Command::new(rsgain);
+    if machine {
+        command.stdout(std::process::Stdio::null());
+    }
+    let status = command.args(args).status().with_context(|| format!("start {}", rsgain.display()))?;
     if !status.success() {
         bail!("rsgain exited with {status}");
     }

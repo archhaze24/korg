@@ -229,11 +229,11 @@ fn execute_command(ui: &Ui, command: Command) -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Doctor(tools) => Ok(if tools::doctor(ui, tools.opusenc.as_deref(), tools.rsgain.as_deref()) {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        }),
+        Command::Doctor(tools) => {
+            let ready = tools::doctor(ui, tools.opusenc.as_deref(), tools.rsgain.as_deref());
+            ui.event("result", if ready { "Tools and preset ready" } else { "Check tools and preset" });
+            Ok(if ready { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+        }
         Command::Fakes(args) if !(args.mark_ok.is_empty() && args.unmark.is_empty()) => {
             let real = !args.mark_ok.is_empty();
             let targets = if real { args.mark_ok } else { args.unmark };

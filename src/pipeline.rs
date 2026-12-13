@@ -264,6 +264,24 @@ impl<'a> Pipeline<'a> {
         if counts.skipped_albums > 0 {
             summary.push_str(&format!(", albums skipped={}", counts.skipped_albums));
         }
+        if self.ui.job.is_some() && opts.steps.encode {
+            let result = if opts.dry_run {
+                "Preview only. Music unchanged.".to_owned()
+            } else {
+                format!(
+                    "Encoded {}, copied {}, skipped albums {}",
+                    counts.encoded, counts.copied_mp3, counts.skipped_albums
+                )
+            };
+            self.ui.event("result", result);
+            return Ok(if self.cancelled() {
+                Outcome::Cancelled
+            } else if errors.is_empty() {
+                Outcome::Clean
+            } else {
+                Outcome::Errors
+            });
+        }
         if self.cancelled() {
             self.ui.warn(format!("Interrupted. {summary}"));
             return Ok(Outcome::Cancelled);
@@ -754,7 +772,7 @@ impl<'a> Pipeline<'a> {
             self.ui.info(format!("{} albums skipped: destination folder exists", counts.skipped_albums));
         }
         let total: usize = todo.iter().map(|(_, _, pending, _)| pending.len()).sum();
-        self.ui.event("plan", format!("{} albums, {total} tracks", todo.len()));
+        self.ui.event("plan", format!("Albums: {} · Tracks: {total}", todo.len()));
         if opts.dry_run {
             return affected;
         }
@@ -801,6 +819,7 @@ impl<'a> Pipeline<'a> {
                     }
                 }
                 bar.inc(1);
+                self.ui.event("progress", format!("Copying {}/{total}", bar.position()));
             }
             let results: Vec<Option<Result<crate::encode::Encoded>>> = pool.install(|| {
                 flacs

@@ -133,6 +133,8 @@ fn machine_preview_and_album_lookup_are_read_only_with_existing_lyrics() {
         String::from_utf8(output.stdout).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
     assert!(events.iter().any(|e| e["event"] == "plan" && e["version"] == 1));
     assert_eq!(events.last().unwrap()["status"], "done");
+    assert_eq!(events.last().unwrap()["message"], "Preview only. Music unchanged.");
+    assert_eq!(events.last().unwrap()["plan"], "Albums: 3 · Tracks: 4");
     let fetch = || {
         Command::new(env!("CARGO_BIN_EXE_korg"))
             .env("XDG_STATE_HOME", f.root.path().join("state"))
@@ -156,7 +158,9 @@ fn machine_preview_and_album_lookup_are_read_only_with_existing_lyrics() {
     };
     let out = fetch();
     assert!(out.status.success());
-    assert!(String::from_utf8(out.stdout).unwrap().contains("2 kept"));
+    let status: serde_json::Value = serde_json::from_slice(&fs::read(job.join("status.json")).unwrap()).unwrap();
+    assert_eq!(status["fetch"]["kept"], 2);
+    assert_eq!(status["fetch"]["outcome"], "kept");
     assert_eq!(Fixture::snapshot(&f.source), before);
     let track = f.source.join("Test Artist/2001 - Test Album/01. First.flac");
     fs::copy(&track, track.with_file_name("duplicate.flac")).unwrap();

@@ -9,6 +9,12 @@ korg --machine-v1 "$HOME/.korg-job" fetch --root ./encoded --artist Example --al
 
 The preview makes no music changes. The second example assumes an existing encoded library. It searches FLAC, MP3 and Opus tags for one exact match within one second of the duration and sends track metadata to LRCLIB for missing synced lyrics. Add `--whole-album` to include tracks in that folder with the same album title. Existing .lrc files are kept.
 
+To select one file even when tags are duplicated, set `--root` to its parent folder and add `--file` with the full canonical path. Keep the tag and duration arguments so korg can check the selection. Hidden files, symbolic links and `--whole-album` are unsupported in this mode.
+
+```sh
+korg --machine-v1 "$HOME/.korg-job" fetch --root "$HOME/encoded" --file "$HOME/encoded/First.opus" --artist Example --album Sample --title First --duration-ms 90000
+```
+
 Read one JSON object per stdout line or read the latest snapshot from `status.json` in the job directory. Keep draining stdout or redirect it to the null device. Human output goes to stderr.
 
 Match the numeric `pid` to your child process and check that the run `id` changed. A concurrent start in the same directory fails immediately and leaves the previous snapshot in place.

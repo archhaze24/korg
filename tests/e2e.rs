@@ -167,6 +167,31 @@ fn machine_preview_and_album_lookup_are_read_only_with_existing_lyrics() {
     let out = fetch();
     assert!(!out.status.success());
     assert!(String::from_utf8(out.stdout).unwrap().contains("Ambiguous"));
+
+    let exact = |file: &Path, title: &str| {
+        Command::new(env!("CARGO_BIN_EXE_korg"))
+            .env("XDG_STATE_HOME", f.root.path().join("state"))
+            .arg("--machine-v1")
+            .arg(&job)
+            .args(["fetch", "--root"])
+            .arg(track.parent().unwrap().canonicalize().unwrap())
+            .arg("--file")
+            .arg(file)
+            .args(["--title", title, "--artist", "Test Artist", "--album", "Test Album", "--duration-ms", "3000"])
+            .output()
+            .unwrap()
+    };
+    let selected = track.canonicalize().unwrap();
+    assert!(exact(&selected, "First").status.success());
+    let status: serde_json::Value = serde_json::from_slice(&fs::read(job.join("status.json")).unwrap()).unwrap();
+    assert_eq!(status["fetch"]["track"], selected.to_str().unwrap());
+    assert_eq!(status["fetch"]["kept"], 1);
+    assert!(!exact(&selected, "Changed").status.success());
+    let link = selected.with_file_name("link.flac");
+    std::os::unix::fs::symlink(&selected, &link).unwrap();
+    assert!(!exact(&link, "First").status.success());
+    assert!(!exact(&f.root.path().join("missing.flac"), "First").status.success());
+    assert!(!selected.with_file_name("duplicate.lrc").exists());
 }
 
 impl Fixture {

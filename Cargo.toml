@@ -46,6 +46,9 @@ uuid = { version = "1.29.2", features = ["v4"] }
 walkdir = "2.5.0"
 which = "8.0.6"
 
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.31.3", features = ["signal"] }
+
 # Keep source locations in backtraces while reducing dev and test build work. The tests
 # decode audio and run the `fakes` filterbanks, which are many times slower unoptimized.
 [profile.dev]

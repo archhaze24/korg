@@ -216,6 +216,10 @@ impl Fixture {
     }
 
     fn korg(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
         // rsgain's per-user preset folder: ~/Library/rsgain/presets on macOS, ~/.config/rsgain/presets elsewhere.
         let home = self.root.path().join("home");
         let presets = if cfg!(target_os = "macos") {
@@ -225,17 +229,16 @@ impl Fixture {
         };
         fs::create_dir_all(&presets).unwrap();
         fs::write(presets.join("opus.ini"), "[Opus]\nOpusMode=s\n").unwrap();
-        Command::new(env!("CARGO_BIN_EXE_korg"))
-            .args(args)
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_korg"));
+        cmd.args(args)
             .arg("--source")
             .arg(&self.source)
             .arg("--dest")
             .arg(&self.dest)
             .env("HOME", &home)
             .env("XDG_STATE_HOME", self.root.path().join("state"))
-            .env("NO_COLOR", "1")
-            .output()
-            .unwrap()
+            .env("NO_COLOR", "1");
+        cmd
     }
 
     fn korg_ok(&self, args: &[&str]) -> String {
@@ -683,6 +686,17 @@ fn failed_album_is_resumed_by_the_next_run() {
 #[cfg(unix)]
 #[test]
 fn short_path_retry_renames_for_gain_and_restores() {
+    short_path_scan(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn preview_leaves_active_renames_alone_and_cancel_restores_them() {
+    short_path_scan(true);
+}
+
+#[cfg(unix)]
+fn short_path_scan(cancel: bool) {
     use std::os::unix::fs::PermissionsExt;
     if !tools_available() {
         return;
@@ -696,9 +710,45 @@ fn short_path_retry_renames_for_gain_and_restores() {
     )
     .unwrap();
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
-    let text = fx.korg_ok(&["run", "--skip", "lyrics,covers", "--opusenc", wrapper.to_str().unwrap(), "-v"]);
-    assert!(text.contains("encoded via short path"), "{text}");
-    assert!(text.contains("Temporarily shortening"), "{text}");
+    let args = ["run", "--skip", "lyrics,covers", "--opusenc", wrapper.to_str().unwrap(), "-v"];
+    if cancel {
+        use std::time::{Duration, Instant};
+        let scanner = fx.root.path().join("scanner");
+        let job = fx.root.path().join("job");
+        let log = job.join("calls");
+        fs::write(&scanner, "#!/bin/sh\necho scan >> \"$CALLS\"\nexec sleep 30\n").unwrap();
+        fs::set_permissions(&scanner, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut machine = vec!["--machine-v1", job.to_str().unwrap()];
+        machine.extend(args);
+        let mut child = fx
+            .command(&machine)
+            .arg("--rsgain")
+            .arg(scanner)
+            .env("CALLS", &log)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        while !log.exists() {
+            assert!(child.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(15));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        fx.korg_ok(&["encode", "--dry-run"]);
+        assert!(!fx.source.join("Test Artist/2001 - Test Album").exists());
+        let status: serde_json::Value = serde_json::from_slice(&fs::read(job.join("status.json")).unwrap()).unwrap();
+        let cancel_at = Instant::now();
+        fs::write(job.join("cancel"), status["id"].as_str().unwrap()).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(130));
+        assert!(cancel_at.elapsed() < Duration::from_secs(10));
+        assert_eq!(fs::read_to_string(log).unwrap(), "scan\n");
+        assert!(fx.source.join("Test Artist/2001 - Test Album/01. First.flac").is_file());
+        assert!(fx.dest.join("Test Artist/2001 - Test Album/01. First.opus").is_file());
+        fx.korg_ok(&["gain"]);
+    } else {
+        let text = fx.korg_ok(&args);
+        assert!(text.contains("encoded via short path"), "{text}");
+        assert!(text.contains("Temporarily shortening"), "{text}");
+    }
     assert!(fx.dest.join("Test Artist/2001 - Test Album/01. First.opus").is_file());
     assert!(fx.source.join("Test Artist/2001 - Test Album/01. First.flac").is_file());
     let leftovers =

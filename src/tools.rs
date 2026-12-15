@@ -55,7 +55,7 @@ fn rsgain_version(line: &str) -> Option<(u32, u32)> {
 /// True when `rsgain` accepts `-p opus`. An empty scan folder is enough to find out.
 fn opus_preset_installed(rsgain: &Path) -> Result<bool> {
     let dir = tempfile::tempdir()?;
-    let out = Command::new(rsgain).args(["easy", "-q", "-m", "MAX", "-p", "opus"]).arg(dir.path()).output()?;
+    let out = Command::new(rsgain).args(["easy", "-q", "-p", "opus"]).arg(dir.path()).output()?;
     let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
     Ok(out.status.success() && !text.contains("Could not locate preset"))
 }

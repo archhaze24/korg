@@ -6,12 +6,17 @@ players can play every album at the same loudness.
 ## What runs
 
 ```sh
-rsgain easy -m MAX -S <source>
-rsgain easy -m MAX -S -p opus <destination>
+rsgain easy -S <source>
+rsgain easy -S -p opus <destination>
 ```
 
-`-m MAX` lets rsgain use all CPU cores. The second command runs even if the first fails. `-S` skips folders whose tracks all have ReplayGain tags already,
-so after adding an album only that album is scanned and the rest of the library is not touched. `--rescan-gain`
+korg avoids parallel scans because rsgain 3.8 can hang. After ten minutes without output, korg stops that scan
+and reports an error. The second command runs even if the first fails. Cancelling stops both scans.
+Wait for korg to exit. The ReplayGain error in `<destination>/korg-report.json` names the library that stalled.
+Retry with `korg gain --source "/path/to/source" --dest "/path/to/destination"` using your original folders.
+If a rescan timed out or you cancelled it, add `--rescan-gain`. Old tags can make a normal retry skip an album.
+
+`-S` skips folders whose tracks all have ReplayGain tags already. `--rescan-gain`
 scans everything again, for example after changing the preset.
 
 This needs rsgain 3.1 or newer and a preset named `opus` ([Requirements](../README.md#requirements));

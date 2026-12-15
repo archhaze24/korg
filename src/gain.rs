@@ -6,8 +6,11 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use uuid::Uuid;
@@ -46,10 +49,15 @@ pub fn shorten_for_replaygain(source: &Path, dest: &Path, affected: &BTreeSet<Pa
     let mut operations = Operations::new();
     save(journal, &operations)?;
     let mut movement = |old: &Path, new: &Path| -> Result<()> {
-        if new.exists() {
+        if occupied(new)? {
             bail!("{} already exists", new.display());
         }
-        operations.push([old.display().to_string(), new.display().to_string()]);
+        let record = |path: &Path| {
+            path.to_str()
+                .map(String::from)
+                .with_context(|| format!("Cannot record a non-UTF-8 path: {}", path.display()))
+        };
+        operations.push([record(old)?, record(new)?]);
         save(journal, &operations)?;
         fs::rename(old, new).with_context(|| format!("rename {} -> {}", old.display(), new.display()))
     };
@@ -86,6 +94,15 @@ pub fn shorten_for_replaygain(source: &Path, dest: &Path, affected: &BTreeSet<Pa
     Ok(())
 }
 
+// A dangling symlink also occupies a name. Never treat an I/O error as absence.
+fn occupied(path: &Path) -> std::io::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Undoes the journaled renames in reverse order and removes the journal.
 /// A collision stops the process and keeps the journal; foreign files are never overwritten.
 pub fn restore_names(journal: &Path) -> Result<()> {
@@ -93,12 +110,12 @@ pub fn restore_names(journal: &Path) -> Result<()> {
         serde_json::from_slice(&fs::read(journal)?).with_context(|| format!("parse {}", journal.display()))?;
     while let Some([old, new]) = operations.last().cloned() {
         let (old_path, new_path) = (Path::new(&old), Path::new(&new));
-        if new_path.exists() {
-            if old_path.exists() {
+        if occupied(new_path)? {
+            if occupied(old_path)? {
                 bail!("Restore collision: {old}; journal: {}", journal.display());
             }
             fs::rename(new_path, old_path).with_context(|| format!("restore {old}"))?;
-        } else if !old_path.exists() {
+        } else if !occupied(old_path)? {
             bail!("Cannot restore missing path: {new}; journal: {}", journal.display());
         }
         operations.pop();
@@ -116,7 +133,8 @@ pub fn restore_names(journal: &Path) -> Result<()> {
 pub fn rsgain_commands(source: &Path, dest: &Path, rescan: bool) -> [Vec<String>; 2] {
     let skip: &[&str] = if rescan { &[] } else { &["-S"] };
     let base = |extra: &[&str], root: &Path| -> Vec<String> {
-        ["easy", "-m", "MAX"]
+        // The parallel scheduler in rsgain 3.8 can hang even on a second, empty scan.
+        ["easy"]
             .into_iter()
             .chain(skip.iter().copied())
             .chain(extra.iter().copied())
@@ -129,15 +147,86 @@ pub fn rsgain_commands(source: &Path, dest: &Path, rescan: bool) -> [Vec<String>
 
 /// Runs one `rsgain` scan with its output going straight to the terminal.
 pub fn run_rsgain(rsgain: &Path, args: &[String]) -> Result<()> {
-    run_scan(rsgain, args, false)
+    run_scan(rsgain, args, false, || false)
 }
 
-pub(crate) fn run_scan(rsgain: &Path, args: &[String], machine: bool) -> Result<()> {
+pub(crate) fn run_scan(rsgain: &Path, args: &[String], machine: bool, cancelled: impl Fn() -> bool) -> Result<()> {
     let mut command = Command::new(rsgain);
-    if machine {
-        command.stdout(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // A wrapper may start another process that inherits both pipes.
+        command.process_group(0);
     }
-    let status = command.args(args).status().with_context(|| format!("start {}", rsgain.display()))?;
+    let mut child = command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("start {}", rsgain.display()))?;
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let activity = Mutex::new(Instant::now());
+    std::thread::scope(|scope| {
+        scope.spawn(|| relay(stdout, (!machine).then(std::io::stdout), &activity));
+        scope.spawn(|| relay(stderr, Some(std::io::stderr()), &activity));
+        monitor(&mut child, &activity, Duration::from_secs(600), cancelled)
+    })
+}
+
+fn relay(mut input: impl Read, mut output: Option<impl Write>, activity: &Mutex<Instant>) {
+    let mut bytes = [0; 8192];
+    while let Ok(n) = input.read(&mut bytes) {
+        if n == 0 {
+            break;
+        }
+        *activity.lock().unwrap() = Instant::now();
+        if let Some(out) = &mut output {
+            let _ = out.write_all(&bytes[..n]).and_then(|_| out.flush());
+        }
+    }
+}
+
+fn monitor(
+    child: &mut Child,
+    activity: &Mutex<Instant>,
+    timeout: Duration,
+    cancelled: impl Fn() -> bool,
+) -> Result<()> {
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        let stop = cancelled();
+        if stop || activity.lock().unwrap().elapsed() >= timeout {
+            // Give the scanner a chance to finish writing tags before forcing exit.
+            #[cfg(unix)]
+            {
+                use nix::sys::signal::{Signal, killpg};
+                let _ = killpg(nix::unistd::Pid::from_raw(child.id() as i32), Signal::SIGINT);
+            }
+            let grace = Instant::now();
+            while child.try_wait()?.is_none() {
+                if grace.elapsed() >= Duration::from_secs(2) {
+                    #[cfg(unix)]
+                    {
+                        use nix::sys::signal::{Signal, killpg};
+                        let _ = killpg(nix::unistd::Pid::from_raw(child.id() as i32), Signal::SIGKILL);
+                    }
+                    let _ = child.kill();
+                    child.wait()?;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if stop {
+                bail!("ReplayGain cancelled");
+            }
+            bail!("No output from rsgain for {} seconds. Wait for korg to finish, then retry.", timeout.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
     if !status.success() {
         bail!("rsgain exited with {status}");
     }
@@ -232,10 +321,40 @@ mod tests {
     #[test]
     fn rsgain_arguments_match_the_two_scans() {
         let [first, second] = rsgain_commands(Path::new("/s"), Path::new("/d"), false);
-        assert_eq!(first, ["easy", "-m", "MAX", "-S", "/s"]);
-        assert_eq!(second, ["easy", "-m", "MAX", "-S", "-p", "opus", "/d"]);
+        assert_eq!(first, ["easy", "-S", "/s"]);
+        assert_eq!(second, ["easy", "-S", "-p", "opus", "/d"]);
         let [first, second] = rsgain_commands(Path::new("/s"), Path::new("/d"), true);
-        assert_eq!(first, ["easy", "-m", "MAX", "/s"]);
-        assert_eq!(second, ["easy", "-m", "MAX", "-p", "opus", "/d"]);
+        assert_eq!(first, ["easy", "/s"]);
+        assert_eq!(second, ["easy", "-p", "opus", "/d"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn silent_scanner_that_ignores_interrupt_is_reaped() {
+        use std::os::unix::process::CommandExt;
+        let mut child = Command::new("sh").args(["-c", "trap '' INT; exec sleep 30"]).process_group(0).spawn().unwrap();
+        let start = Instant::now();
+        let err = monitor(&mut child, &Mutex::new(start), Duration::from_millis(200), || false).unwrap_err();
+        assert!(err.to_string().contains("No output"));
+        assert!(child.try_wait().unwrap().is_some());
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_link_blocks_restore_until_collision_is_resolved() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("renames.json");
+        let old = dir.path().join("old");
+        let new = dir.path().join("new");
+        std::os::unix::fs::symlink("missing", &old).unwrap();
+        fs::write(&new, "audio").unwrap();
+        save(&journal, &vec![[old.display().to_string(), new.display().to_string()]]).unwrap();
+        assert!(restore_names(&journal).is_err());
+        assert!(old.is_symlink() && journal.exists());
+        fs::remove_file(&old).unwrap();
+        restore_names(&journal).unwrap();
+        assert_eq!(fs::read_to_string(old).unwrap(), "audio");
+        assert!(!journal.exists());
     }
 }

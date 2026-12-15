@@ -701,6 +701,7 @@ dependencies = [
  "indicatif",
  "jpeg-encoder",
  "lofty",
+ "nix",
  "rayon",
  "regex",
  "rustfft",

@@ -155,7 +155,7 @@ impl<'a> Pipeline<'a> {
         };
         // The rename journal is shared by all libraries: a gain run on another library could
         // otherwise restore this run's renamed albums in the middle of its scan.
-        let _journal_lock = if steps.gain && !opts.dry_run {
+        let journal_lock = if steps.gain && !opts.dry_run {
             match gain::lock_journal(&self.journal)? {
                 Some(lock) => Some(lock),
                 None => bail!(
@@ -235,7 +235,8 @@ impl<'a> Pipeline<'a> {
             self.gain(&source, &dest, &affected, rsgain.as_deref(), opts);
         }
         // Runs on success, failure and Ctrl+C: never leave albums under their short names.
-        if self.journal.exists()
+        if journal_lock.is_some()
+            && self.journal.exists()
             && let Err(err) = gain::restore_names(&self.journal)
         {
             self.fail("Restore names", &self.journal, format!("{err:#}"));
@@ -935,7 +936,7 @@ impl<'a> Pipeline<'a> {
                 break;
             }
             self.ui.info(format!("rsgain {}", args.join(" ")));
-            match self.ui.suspend(|| gain::run_scan(rsgain, args, self.ui.job.is_some())) {
+            match self.ui.suspend(|| gain::run_scan(rsgain, args, self.ui.job.is_some(), || self.cancelled())) {
                 Ok(()) => self.ui.ok(format!("ReplayGain done: {}", root.display())),
                 // Ctrl+C reaches rsgain too: a scan it stopped is not a failure.
                 Err(_) if self.cancelled() => {}

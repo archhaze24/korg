@@ -36,6 +36,7 @@ const LYRICS_MAX_FAILURES: usize = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Steps {
+    pub cd_quality: bool,
     pub covers: bool,
     pub lyrics: bool,
     pub encode: bool,
@@ -50,11 +51,20 @@ pub struct Steps {
 
 impl Steps {
     pub fn all() -> Self {
-        Self { covers: true, lyrics: true, encode: true, assets: true, gain: true, check: false, fakes: false }
+        Self { covers: true, lyrics: true, encode: true, assets: true, gain: true, ..Self::none() }
     }
 
     pub fn none() -> Self {
-        Self { covers: false, lyrics: false, encode: false, assets: false, gain: false, check: false, fakes: false }
+        Self {
+            cd_quality: false,
+            covers: false,
+            lyrics: false,
+            encode: false,
+            assets: false,
+            gain: false,
+            check: false,
+            fakes: false,
+        }
     }
 
     fn uses_dest(&self) -> bool {
@@ -64,11 +74,11 @@ impl Steps {
     /// Anything besides read-only analysis, so the libraries need the lock and the
     /// destination gets a report. `check` writes only with `--fix`.
     fn writes(&self, fix: bool) -> bool {
-        self.covers || self.lyrics || self.encode || self.assets || self.gain || (self.check && fix)
+        self.cd_quality || self.covers || self.lyrics || self.encode || self.assets || self.gain || (self.check && fix)
     }
 
     fn count(&self) -> usize {
-        [self.fakes, self.covers, self.lyrics, self.check, self.encode, self.assets, self.gain]
+        [self.fakes, self.cd_quality, self.covers, self.lyrics, self.check, self.encode, self.assets, self.gain]
             .into_iter()
             .filter(|&s| s)
             .count()
@@ -188,6 +198,9 @@ impl<'a> Pipeline<'a> {
         let files = list_files(&source)?;
         let tracks: Vec<PathBuf> = files.iter().filter(|p| is_track(p)).cloned().collect();
         if tracks.is_empty() {
+            if steps.cd_quality {
+                self.ui.event("cd_flacs", "0");
+            }
             self.ui.info("No FLAC or MP3 files found.");
             return Ok(Outcome::Clean);
         }
@@ -209,6 +222,53 @@ impl<'a> Pipeline<'a> {
         if steps.fakes {
             next("FLACs made from lossy or lower-resolution audio");
             self.fakes(&source, &tracks, opts);
+        }
+        if steps.cd_quality {
+            next("Source FLACs to 16-bit/44.1 kHz");
+            let cache_path = self.journal.with_file_name("cd-skip-v1.json");
+            let mut cache = crate::cd::Cache::load(&cache_path);
+            let mut pending = Vec::new();
+            for path in tracks.iter().filter(|p| !is_mp3(p)) {
+                if self.cancelled() {
+                    return self.finish(opts, &dest, &counts);
+                }
+                match cache.inspect(path) {
+                    Ok(true) => {
+                        self.ui.detail(format!("Would replace: {}", path.display()));
+                        pending.push(path);
+                    }
+                    Ok(false) => (),
+                    Err(err) => self.fail("Inspect FLAC", path, err),
+                }
+            }
+            self.ui.event("cd_flacs", pending.len().to_string());
+            self.ui.info(format!("Unchanged FLACs skipped from cache: {}", cache.hits));
+            self.ui.info(format!("Source FLACs to convert: {}", pending.len()));
+            if !opts.dry_run && !pending.is_empty() && self.errors.lock().expect("errors lock").is_empty() {
+                let ffmpeg = tools::locate("ffmpeg", None)?;
+                for (i, path) in pending.iter().enumerate() {
+                    if self.cancelled() {
+                        break;
+                    }
+                    self.ui.info(format!("FLAC {}/{}: {}", i + 1, pending.len(), path.display()));
+                    if let Err(err) = crate::cd::convert(path, &ffmpeg, || self.cancelled()) {
+                        self.fail("Convert FLAC", path, format!("{err:#}"));
+                        break;
+                    } else if !self.cancelled()
+                        && let Err(err) = cache.inspect(path)
+                    {
+                        self.ui.warn(format!("Cannot cache {}: {err}", path.display()));
+                    }
+                }
+            }
+            if !opts.dry_run
+                && let Err(err) = cache.save(&cache_path, &source, &tracks)
+            {
+                self.ui.warn(format!("Cannot save FLAC cache: {err}"));
+            }
+            if self.cancelled() || !self.errors.lock().expect("errors lock").is_empty() {
+                return self.finish(opts, &dest, &counts);
+            }
         }
         if steps.covers {
             next("Covers");

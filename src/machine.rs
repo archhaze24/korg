@@ -18,6 +18,8 @@ struct Snapshot {
     event: String,
     message: String,
     plan: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cd_flacs: Option<usize>,
     error: String,
     warning: String,
 }
@@ -74,6 +76,7 @@ impl Job {
         s.message = message.chars().take(512).collect();
         match kind {
             "plan" => s.plan = s.message.clone(),
+            "cd_flacs" => s.cd_flacs = message.parse().ok(),
             "error" => s.error = s.message.clone(),
             "warning" => s.warning = s.message.clone(),
             _ => {}

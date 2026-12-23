@@ -109,6 +109,11 @@ pub struct CommonArgs {
 
 #[derive(Args, Clone)]
 pub struct RunArgs {
+    /// Permanently replace higher-resolution source FLACs with 16-bit/44.1 kHz copies before import.
+    /// Includes previously imported albums. Skips files below either threshold. Back up Source first. Requires ffmpeg.
+    #[arg(long)]
+    pub cd_quality: bool,
+
     #[command(flatten)]
     pub common: CommonArgs,
 
@@ -181,6 +186,7 @@ fn steps_for(command: &Command) -> Option<Steps> {
     match command {
         Command::Run(args) => {
             let mut steps = Steps::all();
+            steps.cd_quality = args.cd_quality;
             for step in &args.skip {
                 match step {
                     Step::Covers => steps.covers = false,

@@ -120,6 +120,72 @@ struct Fixture {
 }
 
 #[test]
+fn cd_quality_only_replaces_eligible_sources_on_request() {
+    if !tools_available() || !have("ffmpeg") {
+        return;
+    }
+    let f = Fixture::new();
+    let dir = f.source.join("rates");
+    fs::create_dir(&dir).unwrap();
+    let cover = f.root.path().join("art.jpg");
+    fs::write(&cover, jpeg(32, 32)).unwrap();
+    let mut tags = BTreeMap::new();
+    for (rate, format) in [(32000, "s16"), (44100, "s32"), (48000, "s16"), (96000, "s32"), (192000, "s32")] {
+        let path = dir.join(format!("{rate}.flac"));
+        run_ok(
+            Command::new("ffmpeg")
+                .args(["-v", "error", "-f", "lavfi", "-i"])
+                .arg(format!("sine=sample_rate={rate}:duration=0.37"))
+                .args(["-sample_fmt", format, "-metadata", "title=Keep me"])
+                .arg(&path),
+        );
+        run_ok(
+            Command::new("metaflac")
+                .args([
+                    "--set-tag=ARTIST=One",
+                    "--set-tag=ARTIST=Two",
+                    "--set-tag=Custom_Field=Привет",
+                    "--set-tag=REPLAYGAIN_TRACK_GAIN=-4.25 dB",
+                ])
+                .arg(&path),
+        );
+        run_ok(Command::new("metaflac").arg(format!("--import-picture-from={}", cover.display())).arg(&path));
+        tags.insert(path.clone(), flac_comments(&path));
+    }
+    let skip = "covers,lyrics,gain,encode";
+    let original = Fixture::snapshot(&f.source);
+    f.korg_ok(&["run", "--skip", skip]);
+    let preview = f.korg_ok(&["run", "--skip", skip, "--cd-quality", "--dry-run", "-v"]);
+    assert!(preview.contains("Would replace:") && preview.contains("96000.flac"));
+    assert!(preview.contains("Source FLACs to convert: 4"), "{preview}");
+    assert_eq!(Fixture::snapshot(&f.source), original);
+    let run = ["run", "--skip", skip, "--cd-quality"];
+    f.korg_ok(&run);
+    let after = Fixture::snapshot(&f.source);
+    assert_eq!(original.len(), after.len());
+    for (name, data) in original {
+        if !name.starts_with("rates") || name.ends_with("32000.flac") {
+            assert_eq!(after[&name], data);
+            continue;
+        }
+        let path = f.source.join(name);
+        let info = claxon::FlacReader::open(&path).unwrap().streaminfo();
+        assert_eq!((info.sample_rate, info.bits_per_sample), (44100, 16));
+        assert_eq!(flac_comments(&path), tags[&path]);
+        let file = FlacFile::read_from(&mut fs::File::open(path).unwrap(), ParseOptions::new()).unwrap();
+        assert_eq!(file.pictures()[0].0.data(), jpeg(32, 32));
+    }
+    let repeat = f.korg_ok(&run);
+    assert!(repeat.contains("Source FLACs to convert: 0"));
+    assert!(repeat.contains("Unchanged FLACs skipped from cache: 8"), "{repeat}");
+    assert_eq!(Fixture::snapshot(&f.source), after);
+    fs::write(dir.join("96000.flac"), b"broken").unwrap();
+    let broken = Fixture::snapshot(&f.source);
+    assert!(!f.korg(&run).status.success());
+    assert_eq!(Fixture::snapshot(&f.source), broken);
+}
+
+#[test]
 fn machine_preview_and_album_lookup_are_read_only_with_existing_lyrics() {
     if !tools_available() {
         return;

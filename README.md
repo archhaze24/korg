@@ -23,7 +23,7 @@ happy for it to:
   again; lyrics inside the tags are left alone.
 - **ReplayGain tags in both libraries**, written by rsgain.
 - **korg writes to the source too**: it renames the cover file to `cover.jpg` and rewrites it in place, adds `.lrc`
-  files and writes ReplayGain tags into the FLACs. `korg run --dry-run` shows what every step would change. It never changes their audio or deletes them; in the Opus library only `korg check --fix` deletes
+  files and writes ReplayGain tags into the FLACs. Only `run --cd-quality` replaces source audio. In the Opus library only `korg check --fix` deletes
   tracks, those without a source track. Albums with paths too long for the tools are renamed for the duration of
   the gain step ([details](docs/gain.md)).
 - **No config file**: flags, plus `KORG_SOURCE` and `KORG_DEST` for the two folders.
@@ -84,6 +84,19 @@ library. `-j` sets parallel jobs (default: CPU cores minus 2), `-v` prints every
 korg prints plain lines, with the progress of long steps every 15 seconds. A second korg started
 on the same folders stops with an error; don't edit the source in Picard meanwhile. Hidden files and folders (such
 as macOS `._*` files or Syncthing's `.stversions`) are ignored.
+
+### Convert source FLACs to 16-bit/44.1 kHz
+
+Back up the source first. This optional step permanently replaces higher-resolution FLACs before import,
+including tracks already in the Opus library. Install FFmpeg (`brew install ffmpeg` on macOS).
+Preview the list with `korg run --cd-quality --dry-run -v -s ~/Music/flac -d ~/Music/opus`.
+Remove `--dry-run` to convert and run the usual import. Omit `--cd-quality` to leave source audio alone.
+
+korg skips files already at 16-bit/44.1 kHz or below either threshold. It keeps tags and embedded pictures,
+checks each temporary file before replacement and leaves completed conversions in place on cancellation.
+Embedded cue sheets and application blocks stop conversion of that file. Existing Opus tracks stay in place.
+After a real run, korg skips reading FLAC headers for files that need no conversion while their path, size
+and modification time stay the same. A preview reads this cache without updating it.
 
 ## How it works
 

@@ -31,25 +31,30 @@ const PLATFORMS = [
 ];
 
 const MARKER = ".korg-npm-dist";
+const MARKER_TEXT = "created by npm/build.mjs; safe to delete and overwrite\n";
 
-// The output directory is wiped on every build, so refuse anything that is not clearly a
+// A successful build replaces the output, so refuse anything that is not clearly a
 // scratch dist: the repo root or its ancestors, the home dir, the filesystem root, and any
 // non-empty directory that was not created by a previous run (no marker file).
-function checkOut(out) {
-  const real = fs.existsSync(out) ? fs.realpathSync(out) : out;
+function checkOut(out, assets) {
+  const stat = fs.lstatSync(out, { throwIfNoEntry: false });
+  if (stat && !stat.isDirectory()) throw new Error(`--out ${out} must be a directory without symlinks`);
+  const real = stat ? fs.realpathSync(out) : out;
   const contains = (parent, child) => {
     const rel = path.relative(parent, child);
-    return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+    return rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
   };
   const protectedDirs = [os.homedir(), path.parse(real).root];
   if (contains(real, root) || contains(real, fs.realpathSync(root)) || protectedDirs.some((dir) => path.resolve(dir) === real)) {
     throw new Error(`refusing to use ${out} as --out: it is the repo root, one of its ancestors, the home directory or /`);
   }
-  if (fs.existsSync(out)) {
-    if (!fs.statSync(out).isDirectory()) throw new Error(`--out ${out} exists and is not a directory`);
-    if (fs.readdirSync(out).length > 0 && !fs.existsSync(path.join(out, MARKER))) {
-      throw new Error(`refusing to overwrite non-empty ${out}: it has no ${MARKER} marker from a previous build`);
-    }
+  if (assets && contains(real, fs.realpathSync(assets))) {
+    throw new Error("--assets must be outside the output directory");
+  }
+  if (!stat || fs.readdirSync(out).length === 0) return;
+  const marker = path.join(out, MARKER);
+  if (!fs.lstatSync(marker, { throwIfNoEntry: false })?.isFile() || fs.readFileSync(marker, "utf8") !== MARKER_TEXT) {
+    throw new Error(`refusing to overwrite ${out} without a valid ${MARKER} marker from a previous build`);
   }
 }
 
@@ -59,7 +64,7 @@ function parseArgs(argv) {
     const arg = argv[i];
     if (arg === "--assets") args.assets = path.resolve(argv[++i]);
     else if (arg === "--out") args.out = path.resolve(argv[++i]);
-    else if (!args.tag && /^v\d+\.\d+\.\d+/.test(arg)) args.tag = arg;
+    else if (!args.tag && /^v\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(arg)) args.tag = arg;
     else throw new Error(`unexpected argument: ${arg}`);
   }
   if (!args.tag) throw new Error("usage: node npm/build.mjs vX.Y.Z [--assets <dir>] [--out <dir>]");
@@ -95,10 +100,9 @@ async function obtain(tag, platform, assetsDir, workDir) {
   if (assetsDir) {
     const file = path.join(assetsDir, name);
     if (!fs.existsSync(file)) throw new Error(`missing asset ${file}`);
-    // Local archives are verified too when a .sha256 sits next to them.
     const sum = `${file}.sha256`;
-    if (fs.existsSync(sum)) verifyChecksum(file, fs.readFileSync(sum, "utf8"), sum);
-    else console.warn(`warning: no ${path.basename(sum)} next to ${name}; archive not verified`);
+    if (!fs.existsSync(sum)) throw new Error(`missing checksum ${sum}`);
+    verifyChecksum(file, fs.readFileSync(sum, "utf8"), sum);
     return file;
   }
   const base = `https://github.com/${REPO}/releases/download/${tag}/${name}`;
@@ -129,7 +133,7 @@ function findFile(dir, fileName) {
     if (entry.isDirectory()) {
       const found = findFile(full, fileName);
       if (found) return found;
-    } else if (entry.name === fileName) {
+    } else if (entry.isFile() && entry.name === fileName) {
       return full;
     }
   }
@@ -144,19 +148,24 @@ async function main() {
   const { tag, assets, out } = parseArgs(process.argv.slice(2));
   const version = tag.slice(1);
   const manifest = JSON.parse(fs.readFileSync(path.join(root, "npm", "korg", "package.json"), "utf8")); // shared license/author/repository
-  checkOut(out);
-  const work = fs.mkdtempSync(path.join(os.tmpdir(), "korg-npm-"));
+  checkOut(out, assets);
+  fs.mkdirSync(path.dirname(out), { recursive: true });
+  const work = fs.mkdtempSync(path.join(path.dirname(out), ".korg-npm-"));
   try {
-    await build({ tag, assets, out, version, manifest, work });
+    const staged = path.join(work, "dist");
+    await build({ tag, assets, out: staged, version, manifest, work });
+    // Keep the previous packages if any download, verification or extraction fails.
+    checkOut(out, assets);
+    fs.rmSync(out, { recursive: true, force: true });
+    fs.renameSync(staged, out);
   } finally {
     fs.rmSync(work, { recursive: true, force: true });
   }
 }
 
 async function build({ tag, assets, out, version, manifest, work }) {
-  fs.rmSync(out, { recursive: true, force: true });
   fs.mkdirSync(out, { recursive: true });
-  fs.writeFileSync(path.join(out, MARKER), "created by npm/build.mjs; safe to delete and overwrite\n");
+  fs.writeFileSync(path.join(out, MARKER), MARKER_TEXT);
 
   const optionalDependencies = {};
   for (const platform of PLATFORMS) {

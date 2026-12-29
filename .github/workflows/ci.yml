@@ -1,8 +1,6 @@
 name: CI
 
-# Manual only while the repository is private (GitHub Free minutes): start it from the Actions
-# tab or with `gh workflow run ci.yml`. Switch to push/pull_request triggers when the repository
-# goes public, where Actions are free.
+# Run manually before a release.
 on:
   workflow_dispatch:
 
@@ -34,11 +32,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Install opusenc, rsgain, flac, lame
+      - name: Install opusenc, rsgain, flac, lame and ffmpeg
         run: |
           eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
-          brew install opus-tools rsgain flac lame
+          brew install opus-tools rsgain flac lame ffmpeg
           echo "/home/linuxbrew/.linuxbrew/bin" >> "$GITHUB_PATH"
       - run: cargo test --test e2e
         env:
           KORG_E2E_REQUIRE: "1"
+      - run: node --test npm/build.test.mjs

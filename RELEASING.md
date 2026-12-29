@@ -12,33 +12,28 @@ Package names: crates.io `korg-cli` (installs the binary `korg`; the plain name 
 `@archhaze24/korg` plus platform packages `@archhaze24/korg-<os>-<arch>[-musl]` (the unscoped `korg` is taken),
 Homebrew `archhaze24/tap/korg`, Scoop `korg` from `archhaze24/scoop-bucket`.
 
-The repository is private and Actions minutes are limited (GitHub Free): the `CI` workflow runs only when
-started by hand (`gh workflow run ci.yml`). Run it once before tagging, and run the manual `Release`
-workflow as the dry run in step 1.8. Both are free after the repository goes public.
+The CI workflow runs only when started by hand. A push to `main` does not start a build.
+The Release workflow builds packages on manual runs and publishes a GitHub release on tag pushes.
 
-## 0. Prerequisites (once)
+## 0. Prerequisites
 
-- `cargo login` with a crates.io API token (scopes `publish-new` + `publish-update`).
-- `npm login` as `archhaze24` (2FA prompts for an OTP on every `npm publish`). All eight packages are new in the
-  first release; the scope `@archhaze24` already exists.
-- Node >= 18, `tar` (bsdtar on macOS is fine), `gh` (optional).
-- The repos `archhaze24/homebrew-tap` (`Formula/`) and `archhaze24/scoop-bucket` (`bucket/`) already exist.
-- The repository must be public before users can download release assets, `brew install` or `scoop install`
-  (the formula and manifest point at the public release URLs). Make it public only when you decide to.
+- Sign in to crates.io and npm as the package maintainer. Check access to the `@archhaze24` scope.
+- Install Rust, Node 18 or newer, tar, unzip, Python 3 and `gh`.
+- Check access to `archhaze24/homebrew-tap` and `archhaze24/scoop-bucket`.
 
 ## 1. Prepare
 
-1. Get the release commit onto `main` and start the `CI` workflow by hand; wait until it is green.
-2. Bump `version` in `Cargo.toml` (and `Cargo.lock` follows with `cargo check`).
-3. Finish `CHANGELOG.md`: rename `## [Unreleased]` notes into `## [X.Y.Z] - <date>` and keep an empty
-   `## [Unreleased]` heading above it. Preview with `.github/scripts/release-notes.sh vX.Y.Z`.
-4. Check the "Install" section of `README.md`: it must list only channels that work after the release.
-5. `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test`
-6. `cargo publish --dry-run` (must succeed) and `cargo package --list` (no stray files).
-7. Commit (`chore(release): X.Y.Z`), push `main`.
-8. Optional safety net: run the release workflow manually. It builds all seven targets and checks the
-   changelog, but never creates a release: `gh workflow run release.yml --ref main`. The tag/version check is
-   skipped on manual runs.
+1. Bump `version` in `Cargo.toml` and run `cargo check` to update `Cargo.lock`.
+2. Move the `## [Unreleased]` notes into `## [X.Y.Z] - <date>` and keep an empty `## [Unreleased]` heading
+   above them. Preview with `.github/scripts/release-notes.sh vX.Y.Z`.
+3. Check that the README install instructions match the new release.
+4. Run `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked`
+   and `node --test npm/build.test.mjs` on Linux or macOS.
+5. Commit as `chore(release): X.Y.Z`. Check `cargo package --list` for stray files and run
+   `cargo publish --dry-run --locked` from the clean tree.
+6. Push `main`. Run `gh workflow run ci.yml --ref main` and wait for CI to pass on that commit.
+7. For a test build of all seven targets, run `gh workflow run release.yml --ref main`.
+   Check the version and release notes locally before tagging. Manual runs skip the tag comparison.
 
 ## 2. GitHub release (binaries)
 
@@ -84,10 +79,12 @@ Publish the seven platform packages first, then the launcher, all with `npm publ
 packages need it). For a prerelease version (contains `-`) add `--tag next` to every `npm publish`, otherwise it
 becomes `latest`.
 
-`build.mjs` wipes its `--out` directory: it refuses the repo root, its ancestors, the home dir and `/`, and
-refuses a non-empty directory that lacks the `.korg-npm-dist` marker it writes. Every archive is checked against
-its `.sha256` release asset. After 72 hours a version can no longer be unpublished; use
-`npm deprecate @archhaze24/korg@X.Y.Z "reason"` instead.
+`node npm/build.mjs vX.Y.Z --assets DIR` reads local archives. Each archive needs its matching
+`.sha256` file in the same directory. Keep inputs outside `--out`. A missing checksum or failed download
+leaves the previous packages in place. A successful build replaces the output directory.
+Use a dedicated directory and keep the `.korg-npm-dist` marker there.
+
+To warn users about a broken version, run `npm deprecate @archhaze24/korg@X.Y.Z "reason"`.
 
 ## 5. Verify
 
@@ -114,4 +111,3 @@ the Scoop manifest only prints a note, because korg also needs an rsgain preset 
   `xattr -d com.apple.quarantine korg`. Installing via npm or cargo does not trigger Gatekeeper.
 - The `linux-*-musl` packages carry a fully static binary; the launcher detects musl at runtime and prefers
   them there, and falls back to them when the glibc package is missing.
-- `npm/build.mjs --assets <dir>` builds from already-downloaded archives instead of fetching them.

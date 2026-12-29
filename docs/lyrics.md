@@ -15,13 +15,14 @@ Among matches the closest duration wins; the album only breaks ties.
 
 ## What is saved
 
-Only lyrics with timestamps. An existing `.lrc` with timestamps is kept. One without timestamps is deleted and the
-track is searched again. To replace lyrics, delete the `.lrc`.
+korg keeps an existing `.lrc` with timestamps. It removes an untimed UTF-8 file before lookup, even if LRCLIB
+has no match. Back up any plain text you want to keep. A link or unreadable file produces an error.
+The [`fetch` command](machine.md) keeps existing files, including untimed lyrics.
 
 ## Repeated runs
 
 A track LRCLIB had nothing for is looked up again only after 7 days, so repeated runs stay fast but still pick up
-lyrics added later. `--lyrics-retry-days N` changes the wait, `0` looks every track up on every run.
+lyrics added later. `--lyrics-retry-days N` changes the wait. Use `0` to retry missing lyrics on every run.
 
 A request that gets no answer within 8 seconds fails without retries (`--lyrics-timeout SECS`). Without network,
 or with LRCLIB down, the step stops after 5 failed lookups in a row and reports one error; the next run looks the

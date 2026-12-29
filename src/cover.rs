@@ -7,12 +7,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use image::imageops::{self, FilterType};
 use image::metadata::Orientation;
 use image::{ImageDecoder, ImageFormat, ImageReader};
 
-use crate::fsutil::atomic_write;
+use crate::fsutil::{regular_file, stage};
 
 /// File names (compared case-insensitively) treated as an album cover.
 pub const COVER_NAMES: [&str; 4] = ["cover.jpg", "cover.jpeg", "front.jpg", "folder.jpg"];
@@ -68,8 +68,19 @@ pub struct CoverOutcome {
 /// Cleans one cover and stores it as `cover.jpg` next to the original.
 pub fn process_cover(path: &Path, dry_run: bool) -> Result<CoverOutcome> {
     let target = path.with_file_name(TARGET_NAME);
+    let renamed = path.file_name().is_none_or(|n| n != TARGET_NAME);
+    let source = fs::symlink_metadata(path)?;
+    ensure!(source.is_file(), "Expected a regular cover file at {}", path.display());
+    let same_name = !renamed || regular_file(&target)?;
+    if renamed && same_name {
+        ensure!(
+            same_file::is_same_file(path, &target)? && !entry_exists(&target)?,
+            "Another cover already exists at {}",
+            target.display()
+        );
+    }
     let raw = fs::read(path)?;
-    let reader = ImageReader::open(path)?.with_guessed_format()?;
+    let reader = ImageReader::new(std::io::Cursor::new(&raw)).with_guessed_format()?;
     // A PNG saved under a JPEG name (some downloaders do that) is converted.
     let png = match reader.format() {
         Some(ImageFormat::Jpeg) => false,
@@ -83,11 +94,7 @@ pub fn process_cover(path: &Path, dry_run: bool) -> Result<CoverOutcome> {
     // Stripping drops the EXIF orientation, so a rotated image must be re-encoded upright.
     let rotated = orientation != Orientation::NoTransforms;
     let cleaned = if png || oversized || rotated || raw.len() > MAX_BYTES {
-        let icc = rgb_profile(&mut decoder);
-        let mut img = image::DynamicImage::from_decoder(decoder)?;
-        img.apply_orientation(orientation);
-        let rgb = if img.color().has_alpha() { on_white(&img.to_rgba8()) } else { img.to_rgb8() };
-        let recompressed = recompress(rgb, icc.as_deref())?;
+        let recompressed = decode_cover(decoder, orientation, image::Limits::default())?;
         if png || oversized || rotated {
             recompressed
         } else {
@@ -100,23 +107,24 @@ pub fn process_cover(path: &Path, dry_run: bool) -> Result<CoverOutcome> {
     } else {
         strip_jpeg_metadata(&raw)?
     };
-    let renamed = path.file_name().is_none_or(|n| n != TARGET_NAME);
     let changed = cleaned != raw || renamed;
     if changed && !dry_run {
-        atomic_write(&target, &cleaned)?;
-        if renamed {
-            if same_file::is_same_file(path, &target).unwrap_or(false) {
-                // Case-insensitive filesystem: `Cover.JPG` and `cover.jpg` are one file, but
-                // the entry may keep its old spelling. Go through a temporary name to fix it.
-                if !entry_exists(&target) {
-                    let staging = path.with_file_name(format!(".korg-case-{}", uuid::Uuid::new_v4().simple()));
-                    fs::rename(path, &staging)?;
-                    fs::rename(&staging, &target)?;
+        let staged = stage(&target, cleaned.as_slice())?;
+        staged.as_file().set_permissions(source.permissions())?;
+        if same_name {
+            staged.persist(&target).map_err(|e| e.error)?;
+            // Some case-insensitive filesystems keep the original spelling on replacement.
+            if renamed && !entry_exists(&target)? {
+                let staging = path.with_file_name(format!(".korg-case-{}", uuid::Uuid::new_v4().simple()));
+                fs::rename(path, &staging)?;
+                if let Err(err) = fs::rename(&staging, &target) {
+                    fs::rename(&staging, path).with_context(|| format!("recover cover from {}", staging.display()))?;
+                    return Err(err.into());
                 }
-            } else if path.exists() {
-                // A separate file (another name, or a case-sensitive filesystem).
-                fs::remove_file(path)?;
             }
+        } else {
+            staged.persist_noclobber(&target).map_err(|e| e.error)?;
+            fs::remove_file(path)?;
         }
     }
     Ok(CoverOutcome { target, before: raw.len(), after: cleaned.len(), changed })
@@ -140,12 +148,23 @@ pub fn shrink_picture(data: &[u8]) -> Result<Option<Vec<u8>>> {
         return Ok(None);
     }
     let orientation = decoder.orientation()?;
+    let recompressed = decode_cover(decoder, orientation, image::Limits::default())?;
+    Ok((png || oversized || recompressed.len() * 10 <= data.len() * 9).then_some(recompressed))
+}
+
+fn decode_cover(
+    mut decoder: impl ImageDecoder,
+    orientation: Orientation,
+    mut limits: image::Limits,
+) -> Result<Vec<u8>> {
+    // Like ImageReader::decode, account for the decoded pixels before allocating them.
+    limits.reserve(decoder.total_bytes())?;
+    decoder.set_limits(limits)?;
     let icc = rgb_profile(&mut decoder);
     let mut img = image::DynamicImage::from_decoder(decoder)?;
     img.apply_orientation(orientation);
-    let rgb = if img.color().has_alpha() { on_white(&img.to_rgba8()) } else { img.to_rgb8() };
-    let recompressed = recompress(rgb, icc.as_deref())?;
-    Ok((png || oversized || recompressed.len() * 10 <= data.len() * 9).then_some(recompressed))
+    let rgb = if img.color().has_alpha() { on_white(&img.into_rgba8()) } else { img.into_rgb8() };
+    recompress(rgb, icc.as_deref())
 }
 
 /// Blends a picture with transparency onto a white background.
@@ -158,11 +177,15 @@ fn on_white(rgba: &image::RgbaImage) -> image::RgbImage {
 }
 
 /// True when the directory listing contains exactly this file name (case-sensitive check).
-fn entry_exists(path: &Path) -> bool {
-    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-        return false;
-    };
-    fs::read_dir(parent).is_ok_and(|mut dir| dir.any(|e| e.is_ok_and(|e| e.file_name() == name)))
+fn entry_exists(path: &Path) -> Result<bool> {
+    let parent = path.parent().context("missing cover folder")?;
+    let name = path.file_name().context("missing cover name")?;
+    for entry in fs::read_dir(parent)? {
+        if entry?.file_name() == name {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Identifier at the start of an APP2 segment that holds (part of) an ICC profile.
@@ -425,6 +448,15 @@ mod tests {
     }
 
     #[test]
+    fn decoded_pixels_count_towards_the_image_limit() {
+        let reader = ImageReader::new(std::io::Cursor::new(jpeg(128, 128))).with_guessed_format().unwrap();
+        let mut limits = image::Limits::default();
+        limits.max_alloc = Some(1024);
+        let error = decode_cover(reader.into_decoder().unwrap(), Orientation::NoTransforms, limits).unwrap_err();
+        assert!(matches!(error.downcast_ref::<image::ImageError>(), Some(image::ImageError::Limits(_))));
+    }
+
+    #[test]
     fn dry_run_touches_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("Front.jpg");
@@ -433,6 +465,38 @@ mod tests {
         assert!(outcome.changed);
         assert!(path.exists());
         assert!(!dir.path().join("cover.jpg").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_a_cover_preserves_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Front.jpg");
+        fs::write(&path, with_metadata(&jpeg(80, 90))).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        let result = process_cover(&path, false).unwrap();
+        assert_eq!(fs::metadata(result.target).unwrap().permissions().mode() & 0o777, 0o640);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cover_must_not_replace_a_live_or_broken_link() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Front.jpg");
+        let link = dir.path().join("cover.jpg");
+        let other = dir.path().join("outside.jpg");
+        fs::write(&path, jpeg(80, 90)).unwrap();
+        symlink(&other, &link).unwrap();
+        for dry_run in [true, false] {
+            assert!(process_cover(&path, dry_run).is_err());
+            assert!(link.is_symlink() && path.exists() && !other.exists());
+        }
+        fs::write(&other, "keep").unwrap();
+        assert!(process_cover(&path, false).is_err());
+        assert!(link.is_symlink() && path.exists());
+        assert_eq!(fs::read(&other).unwrap(), b"keep");
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! Everything goes to stderr. Colors follow `NO_COLOR` and TTY detection (via `console`),
 //! and without a TTY progress bars are hidden while status lines still print.
 
+use std::io::Write;
 use std::time::Duration;
 
 use console::{Emoji, Term, style};
@@ -53,7 +54,8 @@ impl Ui {
         if self.tty {
             let _ = self.multi.println(line);
         } else {
-            eprintln!("{line}");
+            // A closed log pipe must not interrupt restoration of album names.
+            let _ = writeln!(std::io::stderr().lock(), "{line}");
         }
     }
 
@@ -75,6 +77,9 @@ impl Ui {
     /// A finding about one thing (`title`), set off by an empty line: `notes` below it, then
     /// `branches` as a tree of name and detail, the details lined up.
     pub fn warn_tree(&self, title: &str, notes: &[String], branches: &[(String, String)]) {
+        if self.job.is_some() {
+            self.event("warning", format!("{title}: {}", notes.join(" · ")));
+        }
         self.emit(String::new());
         self.emit(format!("  {} {}", style(Emoji("▲", "!")).yellow(), style(title).bold()));
         for note in notes {
@@ -146,7 +151,7 @@ fn report_progress(bar: &ProgressBar, label: String) {
                 break;
             }
             let (pos, len) = (bar.position(), bar.length().unwrap_or(0));
-            eprintln!("  {label}: {pos}/{len}");
+            let _ = writeln!(std::io::stderr().lock(), "  {label}: {pos}/{len}");
         }
     });
 }

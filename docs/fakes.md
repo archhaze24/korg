@@ -1,72 +1,58 @@
-# Fakes: FLACs made from lossy files
-
-`korg fakes` looks for FLACs in the source that were made from MP3, AAC or Ogg Vorbis files. korg decodes a minute
-of each FLAC (after the first 5 seconds) and lists the albums with such tracks, naming the tracks when only some of
-the album is affected. It changes nothing and may run next to a `korg run`.
-
-```text
-▲ Some Artist/2019 - Album
-  12 of 12 tracks decoded from MP3 (cut off at 16.0-16.4 kHz, like a 128 kbit/s MP3)
-
-▲ Other Artist/2003 - Record
-  2 of 10 tracks decoded from AAC
-  1 of 10 tracks cut off at 15.8 kHz like a 128 kbit/s MP3, without a frame grid (a weaker sign: maybe a real low-passed master)
-  ├─ 04 - Song.flac     AAC frame grid
-  ├─ 07 - Other.flac    AAC frame grid, cut off at 16.4 kHz
-  └─ 09 - Outro.flac    cut off at 15.8 kHz, no frame grid
-```
-
-## The frame grid
-
-These encoders cut the audio into frames of fixed length (576 samples for MP3, 1024 for AAC and Vorbis) and drop
-many frequencies in each frame; decoding does not bring them back. korg runs the same analysis over the FLAC at every
-possible frame position: at the encoder's own position the dropped frequencies show up as near silence, and genuine
-audio has no such position.
-
-A hit says `decoded from MP3` (or AAC, Vorbis) and is close to proof: replace such tracks with a lossless copy from
-another source. It finds MP3 at 320 kbit/s or LAME's best VBR setting (V0) and AAC at 256 kbit/s, which sound and
-look like the original in a spectrogram.
-
-## The treble cutoff
-
-An MP3 encoder cuts off the treble sharply (near 16 kHz at 128 kbit/s, 19 kHz at 192 kbit/s), while a real
-recording fades out gradually. A cliff between 11 and 19 kHz without a frame grid is reported as a weaker sign, with
-a guess of the bitrate: a transcode that was resampled or edited after decoding, or a genuine master with a steep
-low-pass.
-
-Open such a track in a spectrogram viewer (Spek shows one as soon as a file is dropped on it) before deleting it: a
-transcode shows a flat, hard top edge at the reported frequency all through the track, a real recording thins out
-unevenly. Cutoffs above 19 kHz (where many real masters end) and below 11 kHz (quiet or dark tracks without treble)
-are ignored.
-
-## Not found
-
-- Opus: it fills the frequencies it drops instead of leaving them empty.
-- Transcodes resampled to another rate or speed after decoding, unless they keep a cutoff.
-- Some quiet tracks encoded at high bitrates.
-
-## Fake hi-res
-
-Not lossy, but no better than CD: 24-bit files whose last 8 bits are always empty (16-bit audio padded), and
-88.2-192 kHz files with nothing above about 30 kHz (upsampled from 44.1 or 48 kHz).
-
-## Hiding what you checked
-
-After checking a hit that is real, hide it from later runs. Paths are relative to the source folder (`-s` or
-`KORG_SOURCE`); a folder marks the tracks it holds now.
+# Check a FLAC library for signs of earlier compression
 
 ```sh
-korg fakes --mark-ok "Artist/2001 - Album"
-korg fakes --mark-ok "Artist/2001 - Album/03 - Track.flac"
-korg fakes --unmark "Artist/2001 - Album"         # report it again
+korg fakes -s ~/Music/flac
+korg fakes -s ~/Music/flac -v
 ```
 
-A mark belongs to the audio, not the file name: it stays through retagging, renaming and moving, and ends when the
-track is replaced with a new rip.
+The first command lists suspect albums. The second shows measurements for each track. Neither changes music.
+korg names individual tracks when the results in a folder differ or a track could not be read.
 
-## Speed
+```text
+  ▲ Artist/Album
+    2 of 9 tracks with an MP3 frame grid
+    1 of 9 tracks cut off at 16.0 kHz. A mastering filter can do this too.
+    ├─ 01.flac  MP3 frame grid
+    ├─ 02.flac  MP3 frame grid
+    └─ 07.flac  cut off at 16.0 kHz, no frame grid
+```
 
-The first run takes about half a second of CPU time per track, spread over the cores (`-j`): some 10-15 minutes for
-10,000 tracks on 8 cores. The results are kept, so the next `korg fakes` decodes only files that are new, moved, or
-changed in size or modification time (retagging changes it too). On a library that has not changed it takes
-seconds.
+## What the results mean
+
+- **Frame grid.** MP3, AAC and Vorbis encoders process short, regularly spaced blocks. Some frequencies drop
+  out at those boundaries. korg checks whether that pattern repeats at the same offset in different parts of
+  the track. It can survive decoding to FLAC even at high bitrates. If an MP3 grid and an AAC or Vorbis grid
+  both appear, korg lists the stronger match first. The order cannot tell you which codec came first.
+- **Cutoff without a grid.** A sharp drop from 11 kHz up to 19 kHz can come from an encoder or a filter used
+  in mastering. A spectrogram can show where the treble stops,
+  but cannot establish why.
+- **Possible upsampling.** Above 48 kHz, a sharp cutoff at 19 kHz or higher but below 30 kHz can indicate
+  conversion from a lower sample rate. The recording itself may have little treble.
+- **Unused bits.** A 24-bit file with eight zero bits at the bottom of every sample may come from
+  16-bit audio. This alone says nothing about lossy compression.
+
+Compare with another copy of the same master before replacing a track. A clean result can miss quiet passages,
+high bitrates and audio that was resampled or edited after decoding. korg has no grid test for Opus.
+
+## Hide tracks you checked
+
+Paths are relative to the source. A folder selects all FLACs in it and its subfolders at the time of the command.
+
+```sh
+korg fakes -s ~/Music/flac --mark-ok "Artist/Album/01.flac"
+korg fakes -s ~/Music/flac --unmark "Artist/Album/01.flac"
+```
+
+The mark follows the FLAC audio checksum through renames and tag changes. Copies with the same checksum
+share a mark. korg warns about files without a checksum and skips them, saving the other marks.
+Use `--dry-run` to see these warnings before saving.
+
+## What korg reads
+
+korg analyzes up to 60 seconds per track. It skips the first five seconds when the declared duration exceeds
+25 seconds. Above 48 kHz or with too little audio, `-v` shows `frame grid not tested`.
+`frame grid none` means the test ran and found no match. A scan does not verify the entire file.
+
+An ordinary scan saves the results in the [state folder](state.md). Later scans reuse them while the path,
+size and modification time match. A change to the analysis algorithm can also trigger a new scan.
+`--dry-run` reads the cache and leaves both the cache and your marks unchanged.

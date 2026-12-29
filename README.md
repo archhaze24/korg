@@ -1,55 +1,51 @@
 # korg
 
-Kirby's music organizer: a very opinionated CLI that turns a FLAC library tagged with
-[MusicBrainz Picard](https://picard.musicbrainz.org) into a compact Opus library, with clean covers, synced lyrics
-and ReplayGain. It also finds FLACs that were made from MP3 or AAC files.
+Kirby's music organizer turns a tagged FLAC library into a smaller Opus library on Linux, macOS and Windows.
+It also copies MP3s, resizes covers, fetches synced lyrics and writes ReplayGain tags. You can scan FLACs
+for signs of earlier lossy encoding without importing them.
 
-Works on Linux, macOS and Windows.
+## Before you start
 
-## Opinions
+Tag the music in [MusicBrainz Picard](https://picard.musicbrainz.org) and put each album in its own folder.
+korg uses those tags and mirrors the folder layout. Keep the two libraries in separate folders, outside each other.
 
-korg does one workflow and has almost no settings. It fits if your library already looks like this, or you are
-happy for it to:
-
-- **The library is already tagged.** korg expects albums that went through Picard and never looks up or corrects
-  tags itself: Picard matches releases and writes tags far better than korg could. Tag and file your albums
-  in Picard first; korg takes the tags as they are.
-- **The FLAC library is the master.** One folder per album. The Opus library mirrors its folder layout, and an album
-  is encoded once.
-- **Opus at 160 kbit/s VBR** for everything (`--bitrate` changes it). MP3s in the source are copied as they are.
-  No other formats.
-- **One cover per album**, a JPEG named `cover.jpg`, at most 2000 px on a side. PNG covers become JPEGs.
-- **Synced lyrics only**, as `.lrc` files from LRCLIB. An `.lrc` file without timestamps is deleted and looked up
-  again; lyrics inside the tags are left alone.
-- **ReplayGain tags in both libraries**, written by rsgain.
-- **korg writes to the source too**: it renames the cover file to `cover.jpg` and rewrites it in place, adds `.lrc`
-  files and writes ReplayGain tags into the FLACs. Only `run --cd-quality` replaces source audio. In the Opus library only `korg check --fix` deletes
-  tracks, those without a source track. Albums with paths too long for the tools are renamed for the duration of
-  the gain step ([details](docs/gain.md)).
-- **No config file**: flags, plus `KORG_SOURCE` and `KORG_DEST` for the two folders.
+Back up the source. A normal import can rewrite covers, remove untimed `.lrc` files, download lyrics and
+write gain tags in both libraries. Only [`run --cd-quality`](#convert-source-flacs-to-16-bit441-khz)
+replaces source audio. [`check --fix`](docs/check.md) can delete destination tracks and lyrics.
 
 ## Install
 
+This page describes `main`. The latest release, [0.2.0](https://github.com/archhaze24/korg/releases/tag/v0.2.0),
+predates `check`, `fakes`, `fetch` and `--cd-quality`. To use these commands, install the current code
+with Rust 1.89 or newer. From a checkout, run `cargo install --locked --path . --force`. Without a checkout, run
+
 ```sh
-brew install archhaze24/tap/korg                                          # macOS, Linux
-scoop bucket add archhaze24 https://github.com/archhaze24/scoop-bucket && scoop install korg   # Windows
-npx @archhaze24/korg --help                                               # any, via npm
-cargo install korg-cli                                                    # from source, Rust 1.89+
+cargo install --locked --git https://github.com/archhaze24/korg.git --force
 ```
 
-Prebuilt archives are on the [releases page](https://github.com/archhaze24/korg/releases).
+`--force` replaces Cargo's existing korg binary. Both builds can print `0.2.0`.
+Check that `korg fakes --help` works. If your shell still finds the release first, use
+`~/.cargo/bin/korg` directly or `%USERPROFILE%\.cargo\bin\korg.exe` on Windows.
+
+For a released build, choose one of these commands or download a [prebuilt archive](https://github.com/archhaze24/korg/releases).
+
+```sh
+brew install archhaze24/tap/korg                          # macOS or Linux
+scoop bucket add archhaze24 https://github.com/archhaze24/scoop-bucket && scoop install korg  # Windows
+npx @archhaze24/korg --help                               # run once via npm
+cargo install --locked korg-cli                           # build from crates.io
+```
 
 ## Requirements
 
-korg calls two external tools. Homebrew installs them with the formula; with scoop, npm, cargo or an archive,
-install them yourself:
+For a full import, install the tools below. The Homebrew formula includes both. `check` and `fakes` run without them.
 
 - [`opusenc`](https://opus-codec.org/downloads/) (opus-tools)
 - [`rsgain`](https://github.com/complexlogic/rsgain) 3.1 or newer, with a preset named `opus`
 
-The gain step runs `rsgain easy -p opus`, so create `opus.ini` yourself in rsgain's presets folder:
+Create `opus.ini` in the rsgain presets folder for your system.
 `~/.config/rsgain/presets/` (Linux), `~/Library/rsgain/presets/` (macOS), `%USERPROFILE%\.rsgain\presets\` (Windows).
-With this, Opus files get R128 tags (the loudness tags Opus players read):
+Use the following settings for Opus loudness tags.
 
 ```ini
 [Opus]
@@ -59,31 +55,48 @@ OpusMode=s
 Mode `s` stores the gains relative to -23 LUFS, as the Opus tag standard (RFC 7845) defines them. Mode `r` writes the
 same tags relative to -18 LUFS: players that follow the standard then play Opus files 5 dB louder than the FLAC
 originals. If your `opus.ini` says `OpusMode=r`, change it and run `korg gain --rescan-gain` once with your usual
-`-s` and `-d`: it measures every album again and rewrites only the loudness tags.
+`-s` and `-d`. This measures each album again and rewrites the loudness tags.
 
-In a folder that mixes Opus and MP3, rsgain ignores `[Opus]` and writes plain ReplayGain tags. Write `[Global]`
-instead of `[Opus]` to get R128 tags there too.
+In a folder that mixes Opus and MP3, rsgain ignores `[Opus]` and writes plain ReplayGain tags.
+If your player needs R128 tags for Opus, replace `[Opus]` with `[Global]` in this preset.
 
-`korg doctor` checks the tools, the rsgain version and the preset.
+`korg doctor` checks the tools, the rsgain version and the preset. It also reports whether it found FFmpeg.
 
 ## Usage
 
+Preview an import first. The preview never contacts LRCLIB. Replace the example paths with your library folders.
+
 ```sh
-korg run -s ~/Music/flac -d ~/Music/opus         # all four steps (default folders: ./toencode -> ./encoded)
-korg run --dry-run                               # show what would happen
-korg run --skip lyrics,gain                      # leave steps out
-korg covers | lyrics | encode | gain             # one step only
-korg check [--fix]                               # compare the Opus library with the source
-korg fakes                                       # find FLACs made from MP3, AAC or Vorbis, and fake hi-res
-korg restore-names                               # undo renames after a crash
-korg doctor                                      # check opusenc, rsgain and the preset
+korg run --dry-run -s ~/Music/flac -d ~/Music/opus
 ```
 
-All commands but `restore-names` and `doctor` take `-s` and `-d` (or `KORG_SOURCE` and `KORG_DEST`). Try `korg run --dry-run` first on a real
-library. `-j` sets parallel jobs (default: CPU cores minus 2), `-v` prints every checked file. Piped into `tee` or a file,
-korg prints plain lines, with the progress of long steps every 15 seconds. A second korg started
-on the same folders stops with an error; don't edit the source in Picard meanwhile. Hidden files and folders (such
-as macOS `._*` files or Syncthing's `.stversions`) are ignored.
+Remove `--dry-run` to import. To leave out steps, add `--skip lyrics,gain` or run a single command
+such as `korg encode`. Without `-s` and `-d`, korg uses `KORG_SOURCE` and `KORG_DEST` or defaults to
+`./toencode` and `./encoded`. Use `-v` for file details and `-j N` to limit parallel work.
+
+### Import steps
+
+1. [Covers](docs/covers.md) cleans the source cover and saves it as `cover.jpg`, up to 2000 px on a side.
+2. [Lyrics](docs/lyrics.md) sends track metadata to [LRCLIB](https://lrclib.net) to find timed `.lrc` files.
+3. [Encode](docs/encode.md) converts FLAC to Opus at 160 kbit/s VBR and copies MP3 files.
+   `--bitrate KBPS` changes the bitrate. Only new and unfinished albums get encoded. Covers, lyrics and
+   booklets are copied even with `--skip encode`.
+4. [Gain](docs/gain.md) measures albums with missing ReplayGain tags. Hidden audio, linked folders and
+   linked tracks can block this step. Use `--skip gain` to import without it.
+
+Avoid editing either library during a run. korg blocks another writer on the same folders or their subfolders.
+If a crash leaves temporary album names, run `korg restore-names`.
+
+### Check existing music
+
+```sh
+korg check -v -s ~/Music/flac -d ~/Music/opus
+korg fakes -s ~/Music/flac
+```
+
+[Check](docs/check.md) compares already encoded albums with the source. Review the report before using
+`--fix`. [Fakes](docs/fakes.md) flags possible transcodes, upsampling and unused bits. It never changes
+music. See [state files](docs/state.md) for what korg remembers between runs.
 
 ### Convert source FLACs to 16-bit/44.1 kHz
 
@@ -93,34 +106,18 @@ Preview the list with `korg run --cd-quality --dry-run -v -s ~/Music/flac -d ~/M
 Remove `--dry-run` to convert and run the usual import. Omit `--cd-quality` to leave source audio alone.
 
 korg skips files already at 16-bit/44.1 kHz or below either threshold. It keeps tags and embedded pictures,
-checks each temporary file before replacement and leaves completed conversions in place on cancellation.
+checks the source audio checksum when present and verifies each converted file before replacement.
+Cancelling leaves completed conversions in place.
 Embedded cue sheets and application blocks stop conversion of that file. Existing Opus tracks stay in place.
 After a real run, korg skips reading FLAC headers for files that need no conversion while their path, size
 and modification time stay the same. A preview reads this cache without updating it.
 
-## How it works
+## Exit codes and app integration
 
-`korg run` does four steps, in this order:
-
-1. [**covers**](docs/covers.md): one clean, resized `cover.jpg` per album.
-2. [**lyrics**](docs/lyrics.md): synced lyrics from [LRCLIB](https://lrclib.net) as `.lrc` files.
-3. [**encode**](docs/encode.md): FLAC to Opus, MP3 copied, covers, `.lrc` and booklets copied along. Only new or
-   unfinished albums are encoded.
-4. [**gain**](docs/gain.md): ReplayGain for both libraries, only for albums without it.
-
-Separate commands:
-
-- [**check**](docs/check.md): finds retagged, replaced, missing and extra tracks in albums already encoded, and fixes
-  them with `--fix`. Source and destination can be your whole libraries: a run after adding one album touches only
-  that album.
-- [**fakes**](docs/fakes.md): finds FLACs made from lossy files by the frame grid the encoder leaves behind, and
-  fake hi-res. `--mark-ok` hides tracks you checked and found real.
-- [**state**](docs/state.md): what korg remembers between runs, and where.
-
-## Exit codes
-
-`0` ok, `1` some files failed (see `<dest>/korg-report.json`), `2` bad arguments or setup, `130` interrupted.
-Output goes to stderr; `NO_COLOR` is respected.
+korg exits with `0` on success, `1` on processing errors, `2` on invalid arguments or setup failures and
+`130` on cancellation. Reported differences or suspect tracks alone do not cause failure.
+Human output goes to stderr. [Running korg from another app](docs/machine.md) covers `--machine-v1`,
+cancellation and `fetch` for a single track or album.
 
 ## Development
 
@@ -137,7 +134,9 @@ cargo fmt --check &&
 
 Without Nextest, use `cargo test --locked` for both test steps. Nextest runs unit and integration tests concurrently, and Cargo runs doctests separately.
 
-`tests/e2e.rs` needs `opusenc`, `rsgain`, `flac` and `lame` in `PATH` and skips itself without them. Set `KORG_E2E_REQUIRE=1` to fail if any are missing.
+The full Linux integration suite uses `opusenc`, `opusdec`, `flac`, `metaflac`, `lame`, `ffmpeg` and
+`rsgain`. Set `KORG_E2E_REQUIRE=1` to fail on missing tools. Run the offline package tests on Linux or
+macOS with `node --test npm/build.test.mjs`. They use Node 18+, Python 3, Bash, tar and unzip.
 
 ## License
 

@@ -1,24 +1,13 @@
-//! `korg fakes`: FLAC files that were made from lossy audio or dressed up as hi-res.
-//!
-//! Lossy encoders cut the treble off with a brick-wall low-pass (MP3 at 128 kbit/s near
-//! 16-17 kHz, 192 kbit/s near 19 kHz), while a real CD rip usually has content up to about
-//! 20-22 kHz that fades out gradually. The analysis averages the spectrum of up to a minute
-//! of audio and looks for a cliff: a drop of [`CLIFF_DB`] within a few hundred hertz, with
-//! nothing but the noise floor above it. It also reports 24-bit files whose low 8 bits are
-//! always zero (padded 16-bit audio) and hi-res files with nothing above the CD range
-//! (upsampled). The result is a suspicion, not proof: check a spectrogram before deleting.
-//!
-//! Cutoffs between [`LOSSY_BELOW_HZ`] and 20.5 kHz are not reported: mastering and the
-//! anti-aliasing filters of older converters cut there too, and on real libraries they made
-//! most of the hits, while MP3 at 224-320 kbit/s cuts at the same place. Cutoffs below
-//! [`LOSSY_ABOVE_HZ`] are quiet or dark tracks without treble: an encoder cuts that low only
-//! at 56 kbit/s and less.
+//! `korg fakes` checks up to a minute of decoded audio for a repeating codec frame
+//! grid, a sharp treble cutoff or unused low bits. The spectrum alone cannot tell an
+//! encoder's low-pass from a mastering filter. At CD rates, ignore cutoffs near the
+//! converter's own filter and very dark recordings with little treble.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use rustfft::FftPlanner;
 use rustfft::num_complex::Complex;
 use serde::{Deserialize, Serialize};
@@ -39,16 +28,15 @@ const BELOW_HZ: f64 = 1500.0;
 const SLOPE_HZ: f64 = 400.0;
 /// A cutoff closer than this to the Nyquist frequency is the converter's own filter.
 const NYQUIST_MARGIN_HZ: f64 = 1500.0;
-/// Below this, a cutoff means a lossy source; above it in a hi-res file, upsampling. The
-/// filter of a resampler leaves content a few kilohertz past the old Nyquist frequency
-/// (25.8 kHz for 44.1 kHz upsampled to 96 kHz by ffmpeg), hence the margin.
+/// A cutoff in this range is a weak sign of lossy encoding.
 pub const LOSSY_ABOVE_HZ: f64 = 11_000.0;
 pub const LOSSY_BELOW_HZ: f64 = 19_000.0;
+/// Leave room for the transition band of the resampling filter.
 pub const UPSAMPLED_BELOW_HZ: f64 = 30_000.0;
 
 /// Bump whenever a change to [`analyze_flac`] changes its results, so the analyses cached by
 /// earlier versions are redone. Thresholds in [`Analysis::verdict`] need no bump.
-const ANALYSIS_VERSION: u32 = 4;
+const ANALYSIS_VERSION: u32 = 5;
 
 /// What the decoded audio looks like.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -174,6 +162,32 @@ impl Cache {
         }
     }
 
+    pub(crate) fn probe(&self, track: &Path) -> Result<(Analysis, Option<Stamp>)> {
+        let stamp = Stamp::of(track)?;
+        if let Some(analysis) = self.get(track, &stamp) {
+            return Ok((analysis, None));
+        }
+        let analysis = analyze_flac(track)?;
+        ensure!(stamp == Stamp::of(track)?, "File changed during analysis. Run the check again.");
+        Ok((analysis, Some(stamp)))
+    }
+
+    /// Keep scans of other libraries that finished while this one was decoding.
+    pub(crate) fn merge_updates(mut self, path: &Path, root: &Path, present: &[&PathBuf], updates: Self) -> Result<()> {
+        if updates.entries.is_empty() {
+            let before = self.entries.len();
+            self.prune(root, present);
+            if self.entries.len() == before {
+                return Ok(());
+            }
+        }
+        let _lock = crate::fsutil::lock_state(path)?;
+        let mut latest = Self::load(path);
+        latest.prune(root, present);
+        latest.entries.extend(updates.entries);
+        latest.save(path)
+    }
+
     /// Drops the entries under `root` whose file is not in `present` (deleted or renamed), and
     /// keeps everything outside `root`, which this run did not look at.
     pub fn prune(&mut self, root: &Path, present: &[&PathBuf]) {
@@ -202,15 +216,14 @@ pub fn analyze_flac(path: &Path) -> Result<Analysis> {
         claxon::FlacReader::new_ext(file, options).with_context(|| format!("decode {}", path.display()))?;
     let info = reader.streaminfo();
     let rate = u64::from(info.sample_rate);
-    let total = info.samples.unwrap_or(u64::MAX);
-    // Short tracks: analyze all of them.
-    let skip = if total > rate * (SKIP_SECONDS + 20) { rate * SKIP_SECONDS } else { 0 };
+    // Unknown duration can also mean a very short track.
+    let skip = if info.samples.is_some_and(|n| n > rate * (SKIP_SECONDS + 20)) { rate * SKIP_SECONDS } else { 0 };
     let wanted = rate * ANALYZE_SECONDS;
     let scale = (1.0 / f64::from(1u32 << (info.bits_per_sample - 1))) as f32;
     let mut spectrum = Spectrum::new(info.sample_rate, info.channels as usize);
-    let mut frame = vec![0.0f32; info.channels as usize];
-    // Kept for the frame-grid scan: the left channel and the side signal (empty for mono).
-    let capacity = wanted.min(total) as usize;
+    // The filterbanks only run at up to 48 kHz. Keep no full-length signal for hi-res.
+    let scan_grid = info.sample_rate <= 48_000;
+    let capacity = if scan_grid { wanted.min(info.samples.unwrap_or(wanted)) as usize } else { 0 };
     let mut left = Vec::with_capacity(capacity);
     let mut side = Vec::with_capacity(if info.channels > 1 { capacity } else { 0 });
     let (mut seen, mut used) = (0u64, 0u64);
@@ -221,28 +234,37 @@ pub fn analyze_flac(path: &Path) -> Result<Analysis> {
         let Some(block) = blocks.read_next_or_eof(buffer).with_context(|| format!("decode {}", path.display()))? else {
             break;
         };
-        for i in 0..block.duration() as usize {
-            seen += 1;
-            if seen <= skip || used >= wanted {
-                continue;
+        ensure!(block.channels() == info.channels, "FLAC channel count changed");
+        let duration = u64::from(block.duration());
+        let start = skip.saturating_sub(seen).min(duration);
+        let end = (start + wanted - used).min(duration);
+        let range = start as usize..end as usize;
+        seen += duration;
+        used += end - start;
+        for ch in 0..info.channels {
+            let samples = &block.channel(ch)[range.clone()];
+            bits_or |= samples.iter().fold(0, |bits, s| bits | s);
+            spectrum.extend(ch as usize, samples.iter().map(|&s| s as f32 * scale));
+        }
+        if scan_grid {
+            let first = &block.channel(0)[range.clone()];
+            left.extend(first.iter().map(|&s| s as f32 * scale));
+            if info.channels > 1 {
+                let second = &block.channel(1)[range];
+                side.extend(first.iter().zip(second).map(|(&l, &r)| (l as f32 - r as f32) * (scale * 0.5)));
             }
-            used += 1;
-            for (ch, slot) in frame.iter_mut().enumerate() {
-                let sample = block.channel(ch as u32)[i];
-                bits_or |= sample;
-                *slot = sample as f32 * scale;
-            }
-            left.push(frame[0]);
-            if frame.len() > 1 {
-                side.push((frame[0] - frame[1]) * 0.5);
-            }
-            spectrum.push(&frame);
         }
         buffer = block.into_buffer();
     }
-    let used_bits = if bits_or == 0 { info.bits_per_sample } else { info.bits_per_sample - bits_or.trailing_zeros() };
-    // The filterbanks assume the CD or DVD rate; hi-res files come from studios, not encoders.
-    let evidence = if info.sample_rate <= 48_000 { grid::find(&left, &side) } else { None };
+    ensure!(used > 0, "FLAC contains no audio samples");
+    if let Some(total) = info.samples {
+        ensure!(seen >= total.min(skip + wanted), "FLAC ended before the declared duration");
+        ensure!(seen <= total, "FLAC exceeds the declared duration");
+    }
+    let padding = if bits_or == 0 { 0 } else { bits_or.trailing_zeros() };
+    ensure!(padding < info.bits_per_sample, "FLAC samples exceed the declared bit depth");
+    let used_bits = info.bits_per_sample - padding;
+    let evidence = if scan_grid { grid::find(&left, &side) } else { None };
     let grid = evidence.and_then(|e| e.codec);
     Ok(Analysis {
         sample_rate: info.sample_rate,
@@ -264,7 +286,7 @@ pub fn audio_md5(path: &Path) -> Result<Option<String>> {
 }
 
 /// Hex form of a FLAC audio MD5; all zeros means the encoder did not compute one.
-fn md5_hex(sum: &[u8; 16]) -> Option<String> {
+pub(crate) fn md5_hex(sum: &[u8; 16]) -> Option<String> {
     (sum != &[0; 16]).then(|| sum.iter().map(|b| format!("{b:02x}")).collect())
 }
 
@@ -323,8 +345,7 @@ fn open_past_id3(path: &Path) -> std::io::Result<std::io::BufReader<std::fs::Fil
     Ok(std::io::BufReader::new(file))
 }
 
-/// Running average of the power spectrum, summed over the channels, fed one sample frame at
-/// a time so that memory does not grow with the length or sample rate of a track. Summing
+/// Running average of the power spectrum, fed one block at a time. Summing
 /// powers (instead of mixing to mono first) keeps treble that is out of phase between the
 /// channels.
 struct Spectrum {
@@ -333,6 +354,7 @@ struct Spectrum {
     window: Vec<f32>,
     pending: Vec<Vec<f32>>,
     buffer: Vec<Complex<f32>>,
+    scratch: Vec<Complex<f32>>,
     power: Vec<f64>,
     frames: usize,
 }
@@ -340,12 +362,14 @@ struct Spectrum {
 impl Spectrum {
     fn new(sample_rate: u32, channels: usize) -> Self {
         // About 12 Hz per bin at any sample rate.
-        let size = (sample_rate as usize / 12).next_power_of_two();
+        let size = (sample_rate as usize / 12).max(2).next_power_of_two();
+        let fft = FftPlanner::<f32>::new().plan_fft_forward(size);
         let window =
             (0..size).map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / size as f32).cos()).collect();
         Self {
             sample_rate,
-            fft: FftPlanner::<f32>::new().plan_fft_forward(size),
+            scratch: vec![Complex::default(); fft.get_inplace_scratch_len()],
+            fft,
             window,
             pending: vec![Vec::with_capacity(size); channels.max(1)],
             buffer: vec![Complex::new(0.0, 0.0); size],
@@ -354,25 +378,24 @@ impl Spectrum {
         }
     }
 
-    /// Adds one sample per channel; every full window goes through the FFT.
-    fn push(&mut self, frame: &[f32]) {
-        for (pending, sample) in self.pending.iter_mut().zip(frame) {
-            pending.push(*sample);
-        }
-        if self.pending[0].len() < self.window.len() {
-            return;
-        }
-        for pending in &mut self.pending {
+    /// Keep a partial window per channel between FLAC blocks.
+    fn extend(&mut self, channel: usize, samples: impl Iterator<Item = f32>) {
+        let pending = &mut self.pending[channel];
+        for sample in samples {
+            pending.push(sample);
+            if pending.len() < self.window.len() {
+                continue;
+            }
             for ((slot, sample), w) in self.buffer.iter_mut().zip(pending.iter()).zip(&self.window) {
                 *slot = Complex::new(sample * w, 0.0);
             }
-            self.fft.process(&mut self.buffer);
+            self.fft.process_with_scratch(&mut self.buffer, &mut self.scratch);
             for (total, bin) in self.power.iter_mut().zip(&self.buffer) {
                 *total += f64::from(bin.norm_sqr());
             }
             pending.clear();
+            self.frames += 1;
         }
-        self.frames += 1;
     }
 
     /// Average power in dB per [`BAND_HZ`] band, from 0 Hz up to Nyquist; empty when not
@@ -382,10 +405,14 @@ impl Spectrum {
             return Vec::new();
         }
         let bin_hz = f64::from(self.sample_rate) / self.window.len() as f64;
-        let per_band = ((BAND_HZ / bin_hz).round() as usize).max(1);
-        self.power
-            .chunks(per_band)
-            .map(|band| {
+        // Round each boundary, not the width. Accumulated rounding error otherwise
+        // moves a high-frequency cutoff by several hundred hertz at CD rates.
+        let edge = |i: usize| ((i as f64 * BAND_HZ / bin_hz).ceil() as usize).min(self.power.len());
+        let last_hz = (self.power.len() - 1) as f64 * bin_hz;
+        let bands = (last_hz / BAND_HZ).floor() as usize + 1;
+        (0..bands)
+            .map(|i| {
+                let band = &self.power[edge(i)..edge(i + 1)];
                 let mean = band.iter().sum::<f64>() / (band.len() * self.frames) as f64;
                 10.0 * (mean + 1e-30).log10()
             })
@@ -396,9 +423,7 @@ impl Spectrum {
 /// The cutoff of mono `samples`, see [`cutoff_of`].
 pub fn find_cutoff(samples: &[f32], sample_rate: u32) -> Option<f64> {
     let mut spectrum = Spectrum::new(sample_rate, 1);
-    for sample in samples {
-        spectrum.push(std::slice::from_ref(sample));
-    }
+    spectrum.extend(0, samples.iter().copied());
     cutoff_of(&spectrum.levels(), sample_rate)
 }
 
@@ -411,18 +436,21 @@ fn cutoff_of(levels: &[f64], sample_rate: u32) -> Option<f64> {
     // The last band can hold converter artifacts right at Nyquist.
     let top = levels.len().saturating_sub(1);
     let highest = bands(nyquist - NYQUIST_MARGIN_HZ).min(top.saturating_sub(slope + 1));
-    let mut found = None;
-    let loudest = |range: &[f64]| range.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    for cut in below..=highest {
-        // The edge: music must reach right up to the cutoff, not only somewhere below it.
-        let edge = loudest(&levels[cut - 2..cut]);
-        let music = levels[cut - below..cut].iter().sum::<f64>() / below as f64;
-        let above = loudest(&levels[cut + slope..top]);
-        if edge - above >= CLIFF_DB && music - above >= CLIFF_DB {
-            found = Some(cut as f64 * BAND_HZ);
+    // Walk down from the highest possible edge. Each band joins the running
+    // maximum once, even on a 192 kHz file with hundreds of bands.
+    let mut above = f64::NEG_INFINITY;
+    let mut previous = top;
+    for cut in (below..=highest).rev() {
+        above = levels[cut + slope..previous].iter().copied().fold(above, f64::max);
+        previous = cut + slope;
+        if levels[cut - 1] - above >= CLIFF_DB {
+            let music = levels[cut - below..cut].iter().sum::<f64>() / below as f64;
+            if music - above >= CLIFF_DB {
+                return Some(cut as f64 * BAND_HZ);
+            }
         }
     }
-    found
+    None
 }
 
 #[cfg(test)]
@@ -492,7 +520,12 @@ mod tests {
         let cache = Cache::load(&file);
         assert_eq!(cache.get(&kept, &stamp), Some(analysis.clone()));
         assert_eq!(cache.get(&gone, &stamp), None, "pruned: no longer in the library");
-        assert_eq!(cache.get(&outside, &stamp), Some(analysis), "outside the pruned folder");
+        assert_eq!(cache.get(&outside, &stamp), Some(analysis.clone()), "outside the pruned folder");
+        // A second library started with an empty snapshot before this scan saved.
+        let mut updates = Cache::default();
+        updates.insert(&outside, stamp.clone(), analysis.clone());
+        Cache::default().merge_updates(&file, &other, &[&outside], updates).unwrap();
+        assert_eq!(Cache::load(&file).get(&kept, &stamp), Some(analysis));
         std::fs::write(&kept, b"changed").unwrap();
         assert_eq!(cache.get(&kept, &Stamp::of(&kept).unwrap()), None, "the file changed");
 
@@ -504,6 +537,49 @@ mod tests {
     #[test]
     fn full_band_audio_has_no_cutoff() {
         assert_eq!(find_cutoff(&noise(4, 44_100, None), 44_100), None);
+    }
+
+    #[test]
+    fn a_partial_band_above_the_last_bin_does_not_produce_nan() {
+        let mut spectrum = Spectrum::new(44_001, 1);
+        spectrum.extend(0, std::iter::repeat_n(0.0, spectrum.window.len()));
+        assert!(spectrum.levels().iter().all(|level| level.is_finite()));
+    }
+
+    #[test]
+    fn a_flac_header_without_audio_is_not_a_clean_track() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("truncated.flac");
+        let mut header = [0u8; 42];
+        header[..12].copy_from_slice(b"fLaC\x80\x00\x00\x22\x10\x00\x10\x00");
+        for samples in [0u64, 4096] {
+            let format = (44_100_u64 << 44) | (15 << 36) | samples;
+            header[18..26].copy_from_slice(&format.to_be_bytes());
+            std::fs::write(&path, header).unwrap();
+            assert!(audio_md5(&path).is_ok());
+            assert!(analyze_flac(&path).is_err());
+        }
+    }
+
+    #[test]
+    fn cutoff_is_the_highest_sustained_drop_and_ignores_the_nyquist_bin() {
+        let mut bands = vec![-10.0; 480];
+        bands[60..].fill(-50.0);
+        bands[100..].fill(-90.0);
+        bands[479] = 0.0;
+        assert_eq!(cutoff_of(&bands, 192_000), Some(20_000.0));
+        bands[478] = -12.0;
+        assert_eq!(cutoff_of(&bands, 192_000), None);
+        assert_eq!(cutoff_of(&[], 192_000), None);
+    }
+
+    #[test]
+    fn the_cutoff_uses_the_actual_frequency_of_each_band() {
+        for rate in [44_100, 48_000, 88_200, 96_000] {
+            let wall = 18_000.0;
+            let cutoff = find_cutoff(&noise(3, rate, Some(wall)), rate).expect("cutoff");
+            assert!((cutoff - wall).abs() <= BAND_HZ, "{rate} Hz: {cutoff}");
+        }
     }
 
     #[test]
@@ -520,11 +596,9 @@ mod tests {
         let (full, low) = (noise(4, 44_100, None), noise(4, 44_100, Some(10_000.0)));
         let mut mono = Spectrum::new(44_100, 1);
         let mut stereo = Spectrum::new(44_100, 2);
-        for (l, low) in full.iter().zip(&low) {
-            let r = 2.0 * low - l;
-            mono.push(&[(l + r) / 2.0]);
-            stereo.push(&[*l, r]);
-        }
+        mono.extend(0, low.iter().copied());
+        stereo.extend(0, full.iter().copied());
+        stereo.extend(1, full.iter().zip(&low).map(|(l, low)| 2.0 * low - l));
         assert!(cutoff_of(&mono.levels(), 44_100).is_some());
         assert_eq!(cutoff_of(&stereo.levels(), 44_100), None);
     }

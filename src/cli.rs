@@ -12,12 +12,13 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use crate::encode::DEFAULT_BITRATE;
 use crate::gain;
 use crate::lyrics::Lrclib;
-use crate::pipeline::{Options, Outcome, Pipeline, Steps, mark_fakes};
+use crate::pipeline::{Options, Outcome, Pipeline, Steps, update_marks};
 use crate::tools;
 use crate::ui::Ui;
 
 #[derive(Parser)]
 #[command(name = "korg", version, about = "Kirby's music organizer: covers, synced lyrics, FLAC -> Opus, ReplayGain")]
+#[command(mut_subcommands(step_help))]
 pub struct Cli {
     /// Publish v1 JSON progress and accept cancellation in a private job directory
     #[arg(long, value_name = "DIR")]
@@ -28,6 +29,26 @@ pub struct Cli {
 
     #[command(subcommand)]
     pub command: Command,
+}
+
+// Existing scripts pass the same options to several steps. Keep accepting
+// those arguments, but only advertise the ones a step uses.
+fn step_help(command: clap::Command) -> clap::Command {
+    let name = command.get_name().to_owned();
+    if !matches!(name.as_str(), "covers" | "lyrics" | "encode" | "gain" | "check" | "fakes") {
+        return command;
+    }
+    command.mut_args(|arg| {
+        let visible = match arg.get_id().as_str() {
+            "dest" => matches!(name.as_str(), "encode" | "gain" | "check"),
+            "jobs" => matches!(name.as_str(), "encode" | "fakes"),
+            "bitrate" | "allow_duration_mismatch" | "opusenc" => name == "encode",
+            "lyrics_retry_days" | "lyrics_timeout" => name == "lyrics",
+            "rescan_gain" | "rsgain" => name == "gain",
+            _ => true,
+        };
+        arg.hide(!visible)
+    })
 }
 
 #[derive(Subcommand)]
@@ -44,9 +65,9 @@ pub enum Command {
     Encode(CommonArgs),
     /// Step 4 only: ReplayGain for both libraries with rsgain
     Gain(CommonArgs),
-    /// Compare encoded albums with the source: missing, retagged, re-ripped and extra tracks
+    /// Compare encoded albums with the source for missing tracks, extra files and changed tags or durations
     Check(CheckArgs),
-    /// Find FLACs made from MP3 or other lossy files, and fake hi-res (upsampled or padded)
+    /// Check FLACs for signs of lossy encoding, upsampling or unused bits
     Fakes(FakesArgs),
     /// Undo path shortening left behind by an interrupted ReplayGain run
     RestoreNames,
@@ -75,7 +96,7 @@ pub struct CommonArgs {
     #[arg(short, long, env = "KORG_DEST", default_value = "encoded", value_name = "DIR")]
     pub dest: PathBuf,
 
-    /// Parallel jobs: encodes per album, tracks analyzed by `fakes` [default: CPU cores - 2]
+    /// Tracks to process in parallel [default: CPU cores minus 2, at least 1]
     #[arg(short, long, value_name = "N")]
     pub jobs: Option<usize>,
 
@@ -99,7 +120,7 @@ pub struct CommonArgs {
     #[arg(long, default_value_t = 8, value_name = "SECS")]
     pub lyrics_timeout: u64,
 
-    /// Show what would happen without changing anything
+    /// Preview offline without saving changes
     #[arg(short = 'n', long)]
     pub dry_run: bool,
 
@@ -110,7 +131,7 @@ pub struct CommonArgs {
 #[derive(Args, Clone)]
 pub struct RunArgs {
     /// Permanently replace higher-resolution source FLACs with 16-bit/44.1 kHz copies before import.
-    /// Includes previously imported albums. Skips files below either threshold. Back up Source first. Requires ffmpeg.
+    /// Includes previously imported albums. Skips files below either threshold. Back up the source first. Requires FFmpeg.
     #[arg(long)]
     pub cd_quality: bool,
 
@@ -127,8 +148,8 @@ pub struct CheckArgs {
     #[command(flatten)]
     pub common: CommonArgs,
 
-    /// Update the destination: copy new tags, delete tracks without a source, and mark albums
-    /// with missing or re-ripped tracks so the next run encodes just those
+    /// Update tags and MP3 copies. Delete extra tracks, stale .lrc files and Opus files whose
+    /// duration changed. Run korg encode afterwards to fill the gaps
     #[arg(long)]
     pub fix: bool,
 }
@@ -138,8 +159,8 @@ pub struct FakesArgs {
     #[command(flatten)]
     pub common: CommonArgs,
 
-    /// Mark the tracks of these albums or files as real after checking them, so they are no longer
-    /// reported (paths relative to the source). Nothing is analyzed in this run
+    /// Hide reviewed FLACs by audio checksum. Give files or folders relative to the source.
+    /// Use --dry-run to preview the marks without saving them
     #[arg(long, value_name = "PATH", num_args = 1.., conflicts_with = "unmark")]
     pub mark_ok: Vec<PathBuf>,
 
@@ -217,6 +238,14 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
     result
 }
 
+fn exit_code(outcome: Outcome) -> ExitCode {
+    match outcome {
+        Outcome::Clean => ExitCode::SUCCESS,
+        Outcome::Errors => ExitCode::FAILURE,
+        Outcome::Cancelled => ExitCode::from(130),
+    }
+}
+
 fn execute_command(ui: &Ui, command: Command) -> Result<ExitCode> {
     match command {
         Command::Fetch(args) => crate::fetch::run(args, ui, &Lrclib::new(crate::lyrics::DEFAULT_TIMEOUT)),
@@ -244,8 +273,7 @@ fn execute_command(ui: &Ui, command: Command) -> Result<ExitCode> {
             let real = !args.mark_ok.is_empty();
             let targets = if real { args.mark_ok } else { args.unmark };
             let marks = gain::journal_path().with_file_name("fakes-ok.json");
-            mark_fakes(ui, &args.common.source, &targets, real, &marks)?;
-            Ok(ExitCode::SUCCESS)
+            update_marks(ui, &args.common.source, &targets, real, &marks, args.common.dry_run).map(exit_code)
         }
         command => {
             let steps = steps_for(&command).expect("pipeline command");
@@ -262,12 +290,31 @@ fn execute_command(ui: &Ui, command: Command) -> Result<ExitCode> {
             ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst))?;
             let api = Lrclib::new(Duration::from_secs(common.lyrics_timeout.max(1)));
             let pipeline = Pipeline::new(ui, &cancel, &api, gain::journal_path());
-            let outcome = pipeline.run(&options(common, steps, fix))?;
-            Ok(match outcome {
-                Outcome::Clean => ExitCode::SUCCESS,
-                Outcome::Errors => ExitCode::FAILURE,
-                Outcome::Cancelled => ExitCode::from(130),
-            })
+            pipeline.run(&options(common, steps, fix)).map(exit_code)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn step_help_only_lists_relevant_options_but_still_accepts_shared_arguments() {
+        let mut cli = Cli::command();
+        for (command, visible, hidden) in [
+            ("fakes", "--mark-ok", "--bitrate"),
+            ("covers", "--dry-run", "--dest"),
+            ("check", "--fix", "--jobs"),
+            ("gain", "--rescan-gain", "--opusenc"),
+            ("lyrics", "--lyrics-timeout", "--rsgain"),
+            ("encode", "--bitrate", "--lyrics-retry-days"),
+        ] {
+            let help = cli.find_subcommand_mut(command).unwrap().render_long_help().to_string();
+            assert!(help.contains(visible) && !help.contains(hidden), "{help}");
+        }
+        assert!(Cli::try_parse_from(["korg", "fakes", "-d", "unused", "--bitrate", "160"]).is_ok());
+        assert!(Cli::try_parse_from(["korg", "run", "--skip", "covers,gain", "--cd-quality"]).is_ok());
     }
 }

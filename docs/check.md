@@ -1,32 +1,34 @@
-# Check: keeping one library
+# Keep an existing Opus library in sync
 
-Source and destination can be your whole FLAC and Opus libraries. A `korg run` after adding an album encodes only
-that album, scans ReplayGain only there, and leaves every other file untouched.
+`korg run` skips finished albums. After retagging, replacing or renaming tracks, compare the two
+libraries. This command gives the same preview as `check --fix --dry-run`.
 
-Changes to tracks of albums that are already encoded are not picked up by `korg run`: it skips every album whose
-destination folder exists. Covers and lyrics are, since they are copied on every run. After retagging or replacing
-tracks, run `korg check --fix`, then `korg run`.
+```sh
+korg check -s ~/Music/flac -d ~/Music/opus -v
+```
 
-## `korg check`
+Review the file list and back up the destination. To apply the repairs below, repeat the command with
+`--fix`. Then run `korg encode -s ~/Music/flac -d ~/Music/opus` to fill the gaps and copy covers,
+lyrics and booklets without editing the source.
 
-It only reports and changes nothing. It reads the tags of every track in both libraries and lists:
+Removing tracks leaves the old album gain on the remaining tracks. To update loudness tags after changing
+the track list, run `korg gain --rescan-gain -s ~/Music/flac -d ~/Music/opus`. This rescans both libraries.
 
-- tracks missing in the destination;
-- destination tracks without a source track ("extra"). A track renamed in Picard shows up as one missing and one
-  extra;
-- FLACs with new tags;
-- FLACs with new audio: the duration differs from the Opus file by more than 0.1 s. A new rip of the same length is
-  not noticed; delete its Opus file;
-- MP3s changed since they were copied;
-- `.lrc` files whose source `.lrc` is gone;
-- destination folders without a source album.
+## What `--fix` changes
 
-## `korg check --fix`
+- **FLAC tags changed.** korg updates Opus comments and keeps existing gain tags and pictures.
+- **Duration changed by more than 0.1 seconds.** korg removes the old Opus file and marks the album for encoding.
+  A new rip of the same length can go unnoticed. To force a fresh encode, move the old Opus file outside the
+  library before running `check --fix`.
+- **MP3 is more than two seconds newer than its copy.** korg replaces the copy and clears its gain tags so
+  the next gain scan measures the album again.
+- **Tracks missing.** korg marks the album [unfinished](encode.md#which-albums). The next import fills the gaps.
+- **Extra tracks or lyrics.** Within a matched album, korg deletes destination tracks and `.lrc` files
+  that have no corresponding source. A renamed track can appear as one extra and one missing track.
 
-- copies new tags into the Opus files without encoding them again, so their ReplayGain stays valid;
-- deletes the extra tracks and such `.lrc` files;
-- marks albums with missing tracks or new audio as unfinished (the `.korg-incomplete` file from
-  [encode](encode.md)), so the next `korg run` encodes just those tracks.
+Only a source folder containing a visible FLAC or MP3 file directly inside it counts as an album.
+Emptying or renaming that folder leaves the old destination album intact. After a rename the next
+import adds the new folder. Check the old copy before removing it.
 
-A renamed album folder is a new album to korg: it is encoded again, and `korg check` reports the old destination
-folder as having no source album. Delete such folders by hand; korg never deletes albums.
+If two albums resolve to the same destination folder, korg stops before repairs. Give them distinct names
+in the source. korg also refuses to repair albums through symbolic links.

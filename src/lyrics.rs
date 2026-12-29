@@ -6,7 +6,7 @@
 //! file. The album is only a tie-breaker, so a single released on a
 //! compilation still finds its lyrics.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -18,7 +18,7 @@ use unicode_normalization::UnicodeNormalization;
 use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 
 use crate::audio::TrackInfo;
-use crate::fsutil::atomic_write;
+use crate::fsutil::{atomic_write, regular_file, stage};
 
 pub const MAX_DURATION_DIFF: f64 = 2.0;
 
@@ -65,6 +65,7 @@ pub enum Status {
 /// retagging a track drops them.
 pub struct MissCache {
     entries: BTreeMap<String, u64>,
+    changed: BTreeSet<String>,
     max_age: u64,
     now: u64,
 }
@@ -72,7 +73,7 @@ pub struct MissCache {
 impl MissCache {
     pub fn new(max_age: Duration, now: SystemTime) -> Self {
         let now = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        Self { entries: BTreeMap::new(), max_age: max_age.as_secs(), now }
+        Self { entries: BTreeMap::new(), changed: BTreeSet::new(), max_age: max_age.as_secs(), now }
     }
 
     /// Loads the cache from `path`. A missing or unreadable file is an empty cache: losing it
@@ -91,8 +92,21 @@ impl MissCache {
     /// Writes the entries that have not expired yet. With a zero `max_age` (look everything up
     /// this time) nothing is dropped, so one such run does not wipe the cache.
     pub fn save(&self, path: &Path) -> Result<()> {
-        let live: BTreeMap<&String, &u64> =
-            self.entries.iter().filter(|(_, at)| self.max_age == 0 || self.fresh(**at)).collect();
+        let keep = |at| self.max_age == 0 || self.fresh(at);
+        if self.changed.is_empty() && self.entries.values().all(|&at| keep(at)) {
+            return Ok(());
+        }
+        // A second library may have completed lookups while we waited for LRCLIB.
+        let _lock = crate::fsutil::lock_state(path)?;
+        let mut live = Self::load(path, Duration::from_secs(self.max_age)).entries;
+        for key in &self.changed {
+            if let Some(&at) = self.entries.get(key) {
+                live.insert(key.clone(), at);
+            } else {
+                live.remove(key);
+            }
+        }
+        live.retain(|_, at| keep(*at));
         atomic_write(path, &serde_json::to_vec_pretty(&live)?)
     }
 
@@ -115,11 +129,16 @@ impl MissCache {
     }
 
     pub fn record(&mut self, track: &TrackInfo) {
-        self.entries.insert(Self::key(track), self.now);
+        let key = Self::key(track);
+        self.changed.insert(key.clone());
+        self.entries.insert(key, self.now);
     }
 
     pub fn forget(&mut self, track: &TrackInfo) {
-        self.entries.remove(&Self::key(track));
+        let key = Self::key(track);
+        if self.entries.remove(&key).is_some() {
+            self.changed.insert(key);
+        }
     }
 }
 
@@ -237,6 +256,28 @@ pub fn is_service_error(err: &anyhow::Error) -> bool {
     err.downcast_ref::<ServiceError>().is_some()
 }
 
+pub(crate) enum LrcState {
+    Missing,
+    Untimed,
+    Valid,
+}
+
+pub(crate) fn lrc_state(sidecar: &Path) -> Result<LrcState> {
+    if !regular_file(sidecar)? {
+        return Ok(LrcState::Missing);
+    }
+    let bytes = std::fs::read(sidecar).with_context(|| format!("read {}", sidecar.display()))?;
+    let text = std::str::from_utf8(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes))
+        .with_context(|| format!("{} is not valid UTF-8", sidecar.display()))?;
+    Ok(if has_timestamps(text) { LrcState::Valid } else { LrcState::Untimed })
+}
+
+pub(crate) fn save_new(sidecar: &Path, text: &str) -> Result<()> {
+    let staged = stage(sidecar, format!("{}\n", text.trim()).as_bytes())?;
+    staged.persist_noclobber(sidecar).map_err(|e| e.error).with_context(|| format!("save {}", sidecar.display()))?;
+    Ok(())
+}
+
 /// Looks up lyrics for one track and writes the `.lrc` sidecar next to it. Tracks `misses`
 /// lists as recently not found are not looked up; new misses are added to it.
 pub fn fetch_lyrics(
@@ -246,17 +287,14 @@ pub fn fetch_lyrics(
     misses: &mut MissCache,
 ) -> Result<LyricsResult> {
     let sidecar = path.with_extension("lrc");
-    let mut removed_untimed = false;
-    if sidecar.exists() {
-        let bytes = std::fs::read(&sidecar).with_context(|| format!("read {}", sidecar.display()))?;
-        let text = std::str::from_utf8(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes))
-            .with_context(|| format!("{} is not valid UTF-8", sidecar.display()))?;
-        if has_timestamps(text) {
-            return Ok(LyricsResult { status: Status::Existing, removed_untimed });
+    let removed_untimed = match lrc_state(&sidecar)? {
+        LrcState::Valid => return Ok(LyricsResult { status: Status::Existing, removed_untimed: false }),
+        LrcState::Missing => false,
+        LrcState::Untimed => {
+            std::fs::remove_file(&sidecar)?;
+            true
         }
-        std::fs::remove_file(&sidecar)?;
-        removed_untimed = true;
-    }
+    };
     let track = load_info(path)?;
     if track.title.is_empty() || track.artist.is_empty() || track.album.is_empty() {
         bail!("Missing title/artist/album: {}", path.display());
@@ -266,7 +304,7 @@ pub fn fetch_lyrics(
     }
     let status = match find_record(&track, api).context(ServiceError)? {
         Some(lyrics) => {
-            atomic_write(&sidecar, format!("{}\n", lyrics.trim()).as_bytes())?;
+            save_new(&sidecar, &lyrics)?;
             misses.forget(&track);
             Status::Downloaded
         }
@@ -493,6 +531,27 @@ mod tests {
         let api = ByArtist("Nobody", json!([]), Mutex::new(Vec::new()));
         assert_eq!(run(&path, info("Album"), &api).unwrap().status, Status::NotFound);
         assert_eq!(api.2.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn overlapping_lookups_keep_new_misses_and_do_not_restore_forgotten_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("misses.json");
+        let load = || MissCache::load(&path, Duration::from_secs(86_400));
+        let mut initial = load();
+        initial.save(&path).unwrap();
+        assert!(!path.exists());
+        initial.record(&info("old"));
+        initial.save(&path).unwrap();
+        let (mut first, mut second) = (load(), load());
+        first.record(&info("one"));
+        first.forget(&info("old"));
+        second.record(&info("two"));
+        first.save(&path).unwrap();
+        second.save(&path).unwrap();
+        let merged = load();
+        assert!(merged.recent(&info("one")) && merged.recent(&info("two")));
+        assert!(!merged.recent(&info("old")));
     }
 
     #[test]

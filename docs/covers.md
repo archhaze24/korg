@@ -5,9 +5,9 @@
 ## Which file
 
 `cover.jpg`, `cover.jpeg`, `front.jpg` and `folder.jpg` (any case) are cover candidates. The one found is renamed
-to `cover.jpg`. With several candidates in one folder, `cover.*` wins and the others (such as a `folder.jpg` left by
-Windows Media Player) stay as they are. Without a `cover.*` among several candidates, the folder is reported and
-skipped.
+to `cover.jpg`. With several candidates, korg uses the only `cover.*` and leaves the others alone.
+If both `cover.jpg` and `cover.jpeg` are present, or no single `cover.*` wins, korg reports the folder
+and skips it.
 
 ## What happens to it
 
@@ -20,7 +20,8 @@ skipped.
 ## Embedded artwork
 
 Artwork inside the FLAC files is left alone in the source. The encode step shrinks it in the Opus files by the same
-rules, and embedded PNG artwork becomes a JPEG there (transparency turns white). See [encode](encode.md).
+rules. Embedded PNG artwork becomes a JPEG with white behind transparent areas. A 32×32 PNG file icon
+stays a PNG. See [encode](encode.md).
 
 ## In the destination
 

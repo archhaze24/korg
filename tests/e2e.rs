@@ -25,13 +25,20 @@ fn have(tool: &str) -> bool {
 }
 
 fn tools_available() -> bool {
-    let missing: Vec<_> = ["opusenc", "rsgain", "flac", "lame"].into_iter().filter(|t| !have(t)).collect();
+    let missing: Vec<_> =
+        ["opusenc", "opusdec", "rsgain", "flac", "metaflac", "lame"].into_iter().filter(|t| !have(t)).collect();
     if !missing.is_empty() {
         // CI sets this so a broken tool install fails the job instead of skipping silently.
         assert!(std::env::var_os("KORG_E2E_REQUIRE").is_none(), "e2e tools missing: {missing:?}");
         eprintln!("skipping e2e: missing {missing:?}");
     }
     missing.is_empty()
+}
+
+fn have_ffmpeg() -> bool {
+    let installed = have("ffmpeg");
+    assert!(installed || std::env::var_os("KORG_E2E_REQUIRE").is_none(), "e2e tool missing: ffmpeg");
+    installed
 }
 
 fn wav(path: &Path, seconds: f64, hz: f64) {
@@ -121,7 +128,7 @@ struct Fixture {
 
 #[test]
 fn cd_quality_only_replaces_eligible_sources_on_request() {
-    if !tools_available() || !have("ffmpeg") {
+    if !tools_available() || !have_ffmpeg() {
         return;
     }
     let f = Fixture::new();
@@ -261,10 +268,16 @@ fn machine_preview_and_album_lookup_are_read_only_with_existing_lyrics() {
 }
 
 impl Fixture {
-    fn new() -> Self {
+    fn empty() -> Self {
         let root = tempfile::tempdir().unwrap();
         let source = root.path().join("toencode");
         let dest = root.path().join("encoded");
+        fs::create_dir(&source).unwrap();
+        Self { root, source, dest }
+    }
+
+    fn new() -> Self {
+        let Self { root, source, dest } = Self::empty();
         let scratch = root.path().join("scratch");
         fs::create_dir_all(&scratch).unwrap();
         let album = source.join("Test Artist").join("2001 - Test Album");
@@ -286,6 +299,12 @@ impl Fixture {
     }
 
     fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = self.cli();
+        cmd.args(args).arg("--source").arg(&self.source).arg("--dest").arg(&self.dest);
+        cmd
+    }
+
+    fn cli(&self) -> Command {
         // rsgain's per-user preset folder: ~/Library/rsgain/presets on macOS, ~/.config/rsgain/presets elsewhere.
         let home = self.root.path().join("home");
         let presets = if cfg!(target_os = "macos") {
@@ -296,13 +315,10 @@ impl Fixture {
         fs::create_dir_all(&presets).unwrap();
         fs::write(presets.join("opus.ini"), "[Opus]\nOpusMode=s\n").unwrap();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_korg"));
-        cmd.args(args)
-            .arg("--source")
-            .arg(&self.source)
-            .arg("--dest")
-            .arg(&self.dest)
-            .env("HOME", &home)
+        cmd.env("HOME", &home)
             .env("XDG_STATE_HOME", self.root.path().join("state"))
+            .env_remove("KORG_OPUSENC")
+            .env_remove("KORG_RSGAIN")
             .env("NO_COLOR", "1");
         cmd
     }
@@ -374,9 +390,7 @@ fn encode_strips_gain_tags_and_keeps_everything_else() {
     ));
 
     // The tag rewrite must leave a stream the reference decoder still accepts.
-    if have("opusdec") {
-        run_ok(Command::new("opusdec").arg("--quiet").arg(&encoded).arg("/dev/null"));
-    }
+    run_ok(Command::new("opusdec").arg("--quiet").arg(&encoded).arg("/dev/null"));
     let duration = korg::audio::duration(&encoded).unwrap();
     assert!((duration - 3.0).abs() < 0.1, "{duration}");
 
@@ -581,48 +595,141 @@ fn fakes_finds_a_flac_made_from_mp3() {
     run_ok(Command::new("lame").args(["--quiet", "--decode"]).arg(&mp3).arg(&decoded));
     run_ok(Command::new("flac").args(["-s", "-f", "-o"]).arg(source.join("High/01.flac")).arg(&decoded));
 
-    let korg = |args: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_korg"))
+    let home = root.path().join("user");
+    fs::create_dir(&home).unwrap();
+    let invoke = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_korg"))
             .args(["fakes", "--source"])
             .arg(&source)
             .args(args)
-            .env("XDG_STATE_HOME", root.path().join("state"))
+            .env("HOME", &home)
+            .env("XDG_STATE_HOME", home.join("state"))
             .env("NO_COLOR", "1")
             .output()
-            .unwrap();
+            .unwrap()
+    };
+    let korg = |args: &[&str]| {
+        let out = invoke(args);
         let text = String::from_utf8_lossy(&out.stderr).into_owned();
         assert!(out.status.success(), "{text}");
         text
     };
     let fakes = || {
         let text = korg(&[]);
-        assert!(text.contains("Transcode\n    1 of 2 tracks decoded from MP3 (cut off at 16."), "{text}");
+        assert!(text.contains("Transcode\n    1 of 2 tracks with an MP3 frame grid (cut off at "), "{text}");
         assert!(text.contains("like a 128 kbit/s MP3)"), "{text}");
-        assert!(text.contains(" 01.flac  MP3 frame grid, cut off at 16."), "{text}");
-        assert!(text.contains("High\n    1 of 1 tracks decoded from MP3 (224 kbit/s or more"), "{text}");
+        // LAME's 128 kbit/s transition runs from 16.54 to 17.07 kHz.
+        let cutoff = text.split_once(" 01.flac  MP3 frame grid, cut off at ").unwrap().1;
+        let khz = cutoff.split_whitespace().next().unwrap().parse::<f64>().unwrap();
+        assert!((16.4..=17.2).contains(&khz), "{text}");
+        assert!(text.contains("High\n    1 track with an MP3 frame grid"), "{text}");
         assert!(!text.contains("02.flac") && !text.contains("Real:"), "{text}");
         text
     };
+    korg(&["--dry-run"]);
+    assert!(Fixture::snapshot(&home).is_empty());
     let text = fakes();
     assert!(text.contains("4 FLAC tracks in 3 albums checked, 2 albums suspect"), "{text}");
+    let output = Command::new(env!("CARGO_BIN_EXE_korg"))
+        .arg("--machine-v1")
+        .arg(root.path().join("job"))
+        .args(["fakes", "-s"])
+        .arg(&source)
+        .env("HOME", &home)
+        .env("XDG_STATE_HOME", home.join("state"))
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let events: Vec<serde_json::Value> =
+        String::from_utf8(output.stdout).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(events.iter().filter(|e| e["event"] == "warning").count(), 2);
+    assert_eq!(events.last().unwrap()["status"], "done");
+    assert!(events.last().unwrap()["warning"].as_str().unwrap().contains("MP3 frame grid"));
     // Read-only: no destination folder appears.
     assert!(!root.path().join("encoded").exists());
 
     // The second run decodes only what changed since the first.
+    let cache = Fixture::snapshot(&home);
     let text = fakes();
     assert!(text.contains("4 FLAC tracks in 3 albums checked (4 unchanged since an earlier check"), "{text}");
+    assert!(Fixture::snapshot(&home) == cache);
     run_ok(Command::new("metaflac").arg("--set-tag=TITLE=Retagged").arg(source.join("Real/01.flac")));
     let text = fakes();
     assert!(text.contains("(3 unchanged since an earlier check"), "{text}");
 
     // A track marked as real is not reported, also after a retag; unmarking brings it back.
+    korg(&["--dry-run", "--mark-ok", "Transcode"]);
+    fakes();
+    assert!(!invoke(&["--mark-ok", "Transcode", "absent.flac"]).status.success());
+    fakes();
     let text = korg(&["--mark-ok", "Transcode"]);
     assert!(text.contains("Transcode: 2 of 2 tracks newly marked as real"), "{text}");
     run_ok(Command::new("metaflac").arg("--set-tag=TITLE=Retagged").arg(&transcode));
     let text = korg(&[]);
-    assert!(text.contains("1 albums suspect, 1 tracks hidden by --mark-ok"), "{text}");
+    assert!(text.contains("1 album suspect, 1 track hidden by --mark-ok"), "{text}");
+    korg(&["--dry-run", "--unmark", "Transcode/01.flac"]);
+    assert!(korg(&[]).contains("hidden by --mark-ok"));
     korg(&["--unmark", "Transcode/01.flac"]);
     fakes();
+    fs::write(source.join("High/broken.flac"), "truncated").unwrap();
+    let partial = invoke(&[]);
+    let report = String::from_utf8_lossy(&partial.stderr);
+    assert!(!partial.status.success());
+    assert!(report.contains("High\n    1 of 2 tracks") && report.contains("01.flac  MP3 frame grid"), "{report}");
+}
+
+#[test]
+fn fakes_recognizes_aac_and_vorbis_at_48_khz() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("noise.wav");
+    noise_wav(&input, 6.0);
+    for (encoder, extension, expected) in
+        [("aac", "m4a", korg::grid::Codec::Aac), ("vorbis", "ogg", korg::grid::Codec::Vorbis)]
+    {
+        let lossy = dir.path().join(format!("noise.{extension}"));
+        let decoded = lossy.with_extension(format!("{extension}.flac"));
+        run_ok(
+            Command::new("ffmpeg")
+                .args(["-v", "error", "-i"])
+                .arg(&input)
+                .args(["-ar", "48000", "-c:a", encoder, "-strict", "experimental", "-b:a", "160k"])
+                .arg(&lossy),
+        );
+        run_ok(
+            Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(&lossy).args(["-sample_fmt", "s16"]).arg(&decoded),
+        );
+        let analysis = korg::fakes::analyze_flac(&decoded).unwrap();
+        assert_eq!(analysis.sample_rate, 48_000);
+        assert_eq!(analysis.grid, Some(expected), "{analysis:?}");
+    }
+}
+
+#[test]
+fn fakes_decodes_short_streams_of_unknown_duration_and_rejects_early_eof() {
+    if !tools_available() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let input = root.path().join("noise.wav");
+    let track = root.path().join("track.flac");
+    noise_wav(&input, 2.0);
+    run_ok(Command::new("flac").args(["-s", "-f", "-o"]).arg(&track).arg(input));
+    let known = korg::fakes::analyze_flac(&track).unwrap();
+    assert!(known.evidence.is_some());
+    let mut bytes = fs::read(&track).unwrap();
+    bytes[21] &= 0xf0;
+    bytes[22..26].fill(0);
+    fs::write(&track, &bytes).unwrap();
+    assert_eq!(korg::fakes::analyze_flac(&track).unwrap(), known);
+    bytes[22..26].copy_from_slice(&200_000_u32.to_be_bytes());
+    fs::write(&track, &bytes).unwrap();
+    assert!(korg::fakes::analyze_flac(&track).unwrap_err().to_string().contains("ended"));
+    bytes[22..26].copy_from_slice(&44_100_u32.to_be_bytes());
+    fs::write(&track, &bytes).unwrap();
+    assert!(korg::fakes::analyze_flac(&track).unwrap_err().to_string().contains("exceeds"));
 }
 
 /// `korg check` finds nothing after a full run, then follows a retag and a renamed track.
@@ -643,12 +750,17 @@ fn check_follows_retagged_and_renamed_tracks() {
 
     // Retag in the source: the Opus file gets the new title and keeps its gain tags.
     let multi = fx.source.join("Test Artist/2002 - Multi/CD1/01. One.flac");
-    run_ok(Command::new("metaflac").arg("--remove-tag=TITLE").arg("--set-tag=TITLE=One (remastered)").arg(&multi));
+    run_ok(
+        Command::new("metaflac")
+            .args(["--remove-tag=TITLE", "--set-tag=TITLE=One (remastered)", "--set-tag=ENCODER=Source encoder"])
+            .arg(&multi),
+    );
     let report = fx.korg_ok(&["check"]);
     assert!(report.contains("CD1: 1 retagged"), "{report}");
     fx.korg_ok(&["check", "--fix"]);
     let (tags, pictures) = opus_comments(&fx.dest.join("Test Artist/2002 - Multi/CD1/01. One.opus"));
     assert!(tags.contains(&("TITLE".into(), "One (remastered)".into())), "{tags:?}");
+    assert!(!has_key(&tags, "ENCODER"));
     assert!(has_key(&tags, "R128_TRACK_GAIN"), "{tags:?}");
     assert_eq!(pictures, 1);
 
@@ -671,6 +783,144 @@ fn check_follows_retagged_and_renamed_tracks() {
     assert!(orphan.is_file());
     let after = fx.korg_ok(&["check"]);
     assert!(after.contains("3 albums compared, 0 differ"), "{after}");
+}
+
+#[test]
+fn check_and_import_never_write_through_linked_albums() {
+    use std::os::unix::fs::symlink;
+
+    for link in ["A", "A/Album"] {
+        let fx = Fixture::empty();
+        let album = fx.source.join("A/Album");
+        let other = fx.source.join("B/Album");
+        fs::create_dir_all(&album).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::write(album.join("new.mp3"), "new").unwrap();
+        fs::write(album.join("new.lrc"), "[00:01.00] new").unwrap();
+        fs::write(other.join("keep.mp3"), "keep").unwrap();
+        fs::write(other.join("keep.lrc"), "[00:01.00] keep").unwrap();
+        let target = fx.dest.join(link);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        symlink(if link == "A" { fx.source.join("B") } else { other }, target).unwrap();
+        let original = Fixture::snapshot(&fx.source);
+        let check = fx.korg(&["check", "--fix"]);
+        assert_eq!(Fixture::snapshot(&fx.source), original);
+        assert!(!check.status.success());
+        if have("opusenc") {
+            assert!(!fx.korg(&["encode"]).status.success());
+            assert_eq!(Fixture::snapshot(&fx.source), original);
+        }
+    }
+}
+
+#[test]
+fn gain_checks_both_roots_before_tagging_either_library() {
+    use std::os::unix::fs::symlink;
+    if !tools_available() {
+        return;
+    }
+    let fx = Fixture::empty();
+    let root = fx.root.path();
+    let outside = root.join("outside/keep.flac");
+    flac(root, &outside, "Keep", 2.0, 440.0);
+    fs::copy(&outside, fx.source.join("one.flac")).unwrap();
+    fs::create_dir(&fx.dest).unwrap();
+    let original = fs::read(&outside).unwrap();
+    for (name, kind) in
+        [("album", "directory"), ("one.flac", "file"), ("two.FLAC", "hard"), (".old/three.flac", "hidden")]
+    {
+        let path = fx.dest.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        match kind {
+            "directory" => symlink(outside.parent().unwrap(), &path).unwrap(),
+            "file" => symlink(&outside, &path).unwrap(),
+            "hard" => fs::hard_link(&outside, &path).unwrap(),
+            _ => {
+                fs::copy(&outside, &path).unwrap();
+            }
+        }
+        for dry in [true, false] {
+            let mut args = vec!["gain", "--rescan-gain"];
+            if dry {
+                args.push("--dry-run");
+            }
+            let result = fx.korg(&args);
+            assert!(!result.status.success(), "{name}");
+            let message = String::from_utf8_lossy(&result.stderr);
+            assert!(message.contains(name) && message.contains("--skip gain"), "{message}");
+            assert!(fs::read(&outside).unwrap() == original);
+            assert!(fs::read(fx.source.join("one.flac")).unwrap() == original);
+        }
+        fs::remove_file(&path).unwrap();
+    }
+    fx.korg_ok(&["gain", "--rescan-gain"]);
+    assert!(fs::read(fx.source.join("one.flac")).unwrap() != original);
+}
+
+#[test]
+fn source_only_commands_ignore_a_broken_destination_link() {
+    let fx = Fixture::empty();
+    fs::write(fx.source.join("one.mp3"), "one").unwrap();
+    std::os::unix::fs::symlink(fx.root.path().join("absent"), &fx.dest).unwrap();
+    fx.korg_ok(&["covers", "--dry-run"]);
+    fx.korg_ok(&["fakes"]);
+    assert!(!fx.korg(&["check"]).status.success());
+}
+
+#[test]
+fn doctor_checks_the_preset_and_rejects_an_unusable_executable() {
+    if !tools_available() {
+        return;
+    }
+    let fx = Fixture::empty();
+    let doctor = |args: &[&str]| fx.cli().arg("doctor").args(args).output().unwrap();
+    let good = doctor(&[]);
+    let report = String::from_utf8_lossy(&good.stderr);
+    assert!(good.status.success() && report.contains("preset `opus` is installed"), "{report}");
+    let bad = doctor(&["--opusenc", "false"]);
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("check opusenc"));
+}
+
+#[test]
+fn check_reports_orphans_even_with_an_empty_source() {
+    let fx = Fixture::empty();
+    fs::create_dir_all(fx.dest.join("Album")).unwrap();
+    fs::write(fx.dest.join("Album/01.opus"), "album").unwrap();
+    fs::write(fx.dest.join("01.mp3"), "root").unwrap();
+    let original = Fixture::snapshot(&fx.dest);
+    let report = fx.korg_ok(&["check", "--fix"]);
+    assert!(report.contains("Album: no source album"), "{report}");
+    assert!(report.contains(".: no source album"), "{report}");
+    assert_eq!(Fixture::snapshot(&fx.dest), original);
+}
+
+#[test]
+fn copying_only_assets_does_not_skip_the_next_encode() {
+    if !have("opusenc") {
+        return;
+    }
+    let fx = Fixture::empty();
+    fs::create_dir_all(fx.source.join("Album")).unwrap();
+    fs::write(fx.source.join("Album/01.mp3"), "audio").unwrap();
+    fs::write(fx.source.join("Album/01.lrc"), LRC).unwrap();
+    fs::create_dir_all(fx.dest.join("Album")).unwrap();
+    let other = fx.dest.join("Album/01.LRC");
+    fs::write(&other, "different lyrics").unwrap();
+    let case_sensitive = !fx.dest.join("Album/01.lrc").exists();
+    fx.korg_ok(&["run", "--skip", "covers,lyrics,gain,encode"]);
+    assert!(fx.dest.join("Album/01.lrc").is_file());
+    if case_sensitive {
+        assert_eq!(fs::read_to_string(other).unwrap(), "different lyrics");
+    }
+    fx.korg_ok(&["encode"]);
+    assert!(fx.dest.join("Album/01.mp3").is_file());
+    let marker = fx.dest.join("Album").join(korg::pipeline::INCOMPLETE_MARKER);
+    fs::write(&marker, "incomplete").unwrap();
+    fs::write(fx.source.join("Album/02.mp3"), "audio").unwrap();
+    fs::create_dir(fx.dest.join("Album/02.mp3")).unwrap();
+    assert!(!fx.korg(&["encode"]).status.success());
+    assert!(marker.is_file());
 }
 
 /// Oversized embedded artwork is resized in the Opus file; the FLAC keeps its own.
@@ -747,22 +997,94 @@ fn failed_album_is_resumed_by_the_next_run() {
     assert!(!fx.dest.join("korg-report.json").exists());
 }
 
+#[test]
+fn cancelling_an_active_encoder_keeps_the_source_and_allows_resume() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+    if !tools_available() || !have_ffmpeg() {
+        return;
+    }
+    for tool in ["ffmpeg", "opusenc"] {
+        let fx = Fixture::empty();
+        let track = fx.source.join("Album/01.flac");
+        fs::create_dir(fx.source.join("Album")).unwrap();
+        run_ok(
+            Command::new("ffmpeg")
+                .args(["-v", "error", "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=1"])
+                .arg(&track),
+        );
+        let original = Fixture::snapshot(&fx.source);
+        let wrapper = fx.root.path().join(tool);
+        fs::write(&wrapper, "#!/bin/sh\ntouch \"$STARTED\"\nexec sleep 30\n").unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        let job = fx.root.path().join("job");
+        let started = fx.root.path().join("started");
+        fs::create_dir(&fx.dest).unwrap();
+        let previous = fx.dest.join(korg::pipeline::REPORT_NAME);
+        fs::write(&previous, "previous report").unwrap();
+        let mut args = vec!["--machine-v1", job.to_str().unwrap()];
+        if tool == "ffmpeg" {
+            args.extend(["run", "--cd-quality", "--skip", "covers,lyrics,gain,encode"]);
+        } else {
+            args.push("encode");
+        }
+        let mut child = fx
+            .command(&args)
+            .env("STARTED", &started)
+            .env("PATH", format!("{}:{}", fx.root.path().display(), std::env::var("PATH").unwrap()))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        while !started.exists() {
+            assert!(child.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(10), "{tool}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let status =
+            || serde_json::from_slice::<serde_json::Value>(&fs::read(job.join("status.json")).unwrap()).unwrap();
+        let stop = Instant::now();
+        fs::write(job.join("cancel"), status()["id"].as_str().unwrap()).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(130));
+        assert!(stop.elapsed() < Duration::from_secs(5));
+        assert_eq!(status()["status"], "cancelled");
+        assert_eq!(fs::read_to_string(previous).unwrap(), "previous report");
+        assert!(Fixture::snapshot(&fx.source) == original);
+        assert!(!fx.dest.join("Album/01.opus").exists());
+        if tool == "opusenc" {
+            assert!(fx.dest.join("Album").join(korg::pipeline::INCOMPLETE_MARKER).is_file());
+        }
+        fx.korg_ok(&["encode"]);
+        assert!(fx.dest.join("Album/01.opus").is_file());
+    }
+}
+
 /// A wrapper that pretends the path is too long for the first attempt, to exercise the
 /// short-path retry and the temporary renaming around ReplayGain.
 #[cfg(unix)]
 #[test]
 fn short_path_retry_renames_for_gain_and_restores() {
-    short_path_scan(false);
+    short_path_scan(Stop::None);
 }
 
 #[cfg(unix)]
 #[test]
 fn preview_leaves_active_renames_alone_and_cancel_restores_them() {
-    short_path_scan(true);
+    short_path_scan(Stop::Job);
 }
 
-#[cfg(unix)]
-fn short_path_scan(cancel: bool) {
+#[test]
+fn sigterm_restores_shortened_album_names() {
+    short_path_scan(Stop::Signal);
+}
+
+enum Stop {
+    None,
+    Job,
+    Signal,
+}
+
+fn short_path_scan(stop: Stop) {
     use std::os::unix::fs::PermissionsExt;
     if !tools_available() {
         return;
@@ -777,7 +1099,7 @@ fn short_path_scan(cancel: bool) {
     .unwrap();
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
     let args = ["run", "--skip", "lyrics,covers", "--opusenc", wrapper.to_str().unwrap(), "-v"];
-    if cancel {
+    if !matches!(stop, Stop::None) {
         use std::time::{Duration, Instant};
         let scanner = fx.root.path().join("scanner");
         let job = fx.root.path().join("job");
@@ -792,8 +1114,11 @@ fn short_path_scan(cancel: bool) {
             .arg(scanner)
             .env("CALLS", &log)
             .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
+        // A GUI can close the log pipe before it asks the job to stop.
+        drop(child.stderr.take());
         let start = Instant::now();
         while !log.exists() {
             assert!(child.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(15));
@@ -801,9 +1126,15 @@ fn short_path_scan(cancel: bool) {
         }
         fx.korg_ok(&["encode", "--dry-run"]);
         assert!(!fx.source.join("Test Artist/2001 - Test Album").exists());
-        let status: serde_json::Value = serde_json::from_slice(&fs::read(job.join("status.json")).unwrap()).unwrap();
         let cancel_at = Instant::now();
-        fs::write(job.join("cancel"), status["id"].as_str().unwrap()).unwrap();
+        if matches!(stop, Stop::Signal) {
+            use nix::sys::signal::{Signal, kill};
+            kill(nix::unistd::Pid::from_raw(child.id() as i32), Signal::SIGTERM).unwrap();
+        } else {
+            let status: serde_json::Value =
+                serde_json::from_slice(&fs::read(job.join("status.json")).unwrap()).unwrap();
+            fs::write(job.join("cancel"), status["id"].as_str().unwrap()).unwrap();
+        }
         assert_eq!(child.wait().unwrap().code(), Some(130));
         assert!(cancel_at.elapsed() < Duration::from_secs(10));
         assert_eq!(fs::read_to_string(log).unwrap(), "scan\n");

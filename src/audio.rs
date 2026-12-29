@@ -140,7 +140,7 @@ pub fn sync_opus_tags(flac: &Path, opus: &Path) -> Result<()> {
     let tag = target.vorbis_comments_mut();
     let gain: Vec<(String, String)> = tag.take_items().filter(|(key, _)| is_gain_tag(key)).collect();
     if let Some(comments) = source.vorbis_comments() {
-        for (key, value) in comments.items().filter(|(key, _)| !is_gain_tag(key) && !is_picture_comment(key)) {
+        for (key, value) in comments.items().filter(|(key, _)| !is_encoder_tag(key) && !is_picture_comment(key)) {
             tag.push(key.to_string(), value.to_string());
         }
     }
@@ -176,6 +176,10 @@ fn shrink_pictures(tag: &mut VorbisComments, shrink: &Shrink) -> Result<bool> {
     let mut changed = false;
     for index in 0..tag.pictures().len() {
         let (old, _) = &tag.pictures()[index];
+        // A type 1 file icon must stay a 32x32 PNG.
+        if old.pic_type() == lofty::picture::PictureType::Icon {
+            continue;
+        }
         let Ok(Some(data)) = shrink(old.data()) else { continue };
         let mut builder = Picture::unchecked(data).pic_type(old.pic_type()).mime_type(MimeType::Jpeg);
         if let Some(description) = old.description() {
@@ -260,6 +264,22 @@ mod tests {
         let img = image::RgbImage::from_pixel(8, 4, image::Rgb([1, 2, 3]));
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80).encode_image(&img).unwrap();
         out
+    }
+
+    #[test]
+    fn a_png_file_icon_stays_png_while_the_cover_becomes_jpeg() {
+        use lofty::picture::PictureType;
+        let mut tag = VorbisComments::new();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(32, 32).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let data = png.into_inner();
+        for kind in [PictureType::Icon, PictureType::CoverFront] {
+            let picture = Picture::unchecked(data.clone()).pic_type(kind).mime_type(MimeType::Png).build();
+            tag.insert_picture(picture, None).unwrap();
+        }
+        assert!(shrink_pictures(&mut tag, &crate::cover::shrink_picture).unwrap());
+        assert_eq!(tag.pictures()[0].0.data(), data);
+        assert_eq!(image::guess_format(tag.pictures()[1].0.data()).unwrap(), image::ImageFormat::Jpeg);
     }
 
     #[test]

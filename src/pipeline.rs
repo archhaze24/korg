@@ -22,12 +22,16 @@ use crate::check;
 use crate::cover;
 use crate::encode::Encoder;
 use crate::fakes;
-use crate::fsutil::{atomic_write, lock_libraries, overlaps, resolve_path};
+use crate::fsutil::{
+    TEMP_PREFIX, atomic_write, copy_new, library_folder, lock_libraries, overlaps, regular_file, resolve_path,
+    sync_asset,
+};
 use crate::gain;
-use crate::grid;
-use crate::lyrics::{self, LyricsApi, MissCache, Status};
+use crate::lyrics::{self, LrcState, LyricsApi, MissCache, Status};
 use crate::tools;
 use crate::ui::Ui;
+
+mod scan;
 
 pub const REPORT_NAME: &str = "korg-report.json";
 const LYRICS_PAUSE: Duration = Duration::from_millis(200);
@@ -135,7 +139,15 @@ impl<'a> Pipeline<'a> {
     }
 
     fn cancelled(&self) -> bool {
-        self.cancel.load(Ordering::SeqCst) || self.ui.cancelled()
+        if self.cancel.load(Ordering::SeqCst) {
+            return true;
+        }
+        if self.ui.cancelled() {
+            // Once a job has stopped a scan, never resume it with a partial file list.
+            self.cancel.store(true, Ordering::SeqCst);
+            return true;
+        }
+        false
     }
 
     fn fail(&self, stage: &str, path: &Path, err: impl std::fmt::Display) {
@@ -147,12 +159,17 @@ impl<'a> Pipeline<'a> {
     pub fn run(&self, opts: &Options) -> Result<Outcome> {
         let steps = opts.steps;
         let source = resolve_path(&opts.source)?;
-        let dest = resolve_path(&opts.dest)?;
+        let dest = if steps.uses_dest() { resolve_path(&opts.dest)? } else { opts.dest.clone() };
         if !source.is_dir() {
             bail!("Source folder does not exist: {}", source.display());
         }
-        if steps.uses_dest() && overlaps(&source, &dest) {
-            bail!("Source and destination must not overlap: {} / {}", source.display(), dest.display());
+        if steps.uses_dest() {
+            if dest.try_exists()? && !dest.is_dir() {
+                bail!("Expected a destination folder at {}", dest.display());
+            }
+            if overlaps(&source, &dest) {
+                bail!("Source and destination must not overlap: {} / {}", source.display(), dest.display());
+            }
         }
         // Held until the run ends. A dry run and read-only steps change nothing and may run
         // next to a real run.
@@ -195,14 +212,19 @@ impl<'a> Pipeline<'a> {
         let rsgain =
             if steps.gain && !opts.dry_run { Some(tools::locate("rsgain", opts.rsgain.as_deref())?) } else { None };
 
-        let files = list_files(&source)?;
+        let Some(files) = list_files_until(&source, || self.cancelled())? else {
+            return Ok(Outcome::Cancelled);
+        };
         let tracks: Vec<PathBuf> = files.iter().filter(|p| is_track(p)).cloned().collect();
         if tracks.is_empty() {
             if steps.cd_quality {
                 self.ui.event("cd_flacs", "0");
             }
             self.ui.info("No FLAC or MP3 files found.");
-            return Ok(Outcome::Clean);
+            if steps.check {
+                self.report_orphans(&dest, &BTreeSet::new())?;
+            }
+            return Ok(if self.cancelled() { Outcome::Cancelled } else { Outcome::Clean });
         }
         if opts.dry_run {
             self.ui.plain("Dry run: nothing will be changed.");
@@ -221,7 +243,9 @@ impl<'a> Pipeline<'a> {
         let mut affected = BTreeSet::new();
         if steps.fakes {
             next("FLACs made from lossy or lower-resolution audio");
-            self.fakes(&source, &tracks, opts);
+            if let Err(err) = self.fakes(&source, &tracks, opts) {
+                self.fail("Fakes", &source, format!("{err:#}"));
+            }
         }
         if steps.cd_quality {
             next("Source FLACs to 16-bit/44.1 kHz");
@@ -310,10 +334,10 @@ impl<'a> Pipeline<'a> {
         let reports = opts.steps.uses_dest() && opts.steps.writes(opts.fix) && !opts.dry_run;
         if reports && dest.is_dir() {
             let report = dest.join(REPORT_NAME);
-            if errors.is_empty() {
-                let _ = fs::remove_file(&report);
-            } else {
+            if !errors.is_empty() {
                 atomic_write(&report, &serde_json::to_vec_pretty(&serde_json::json!({ "errors": errors }))?)?;
+            } else if !self.cancelled() {
+                let _ = fs::remove_file(&report);
             }
         }
         self.ui.plain("");
@@ -434,9 +458,10 @@ impl<'a> Pipeline<'a> {
             let key = rel(source, track);
             bar.set_message(key.clone());
             if dry_run {
-                match lrc_state(track) {
-                    LrcState::Valid => existing += 1,
-                    LrcState::Missing | LrcState::Untimed => {
+                match lyrics::lrc_state(&track.with_extension("lrc")) {
+                    Err(err) => self.fail("Lyrics", track, format!("{err:#}")),
+                    Ok(LrcState::Valid) => existing += 1,
+                    Ok(LrcState::Missing | LrcState::Untimed) => {
                         if audio::read_info(track).is_ok_and(|info| misses.recent(&info)) {
                             recent += 1;
                         } else {
@@ -497,209 +522,15 @@ impl<'a> Pipeline<'a> {
         self.ui.info(summary);
     }
 
-    fn fakes(&self, source: &Path, tracks: &[PathBuf], opts: &Options) {
-        let flacs: Vec<&PathBuf> = tracks.iter().filter(|t| !is_mp3(t)).collect();
-        let pool = match rayon::ThreadPoolBuilder::new().num_threads(opts.jobs).build() {
-            Ok(pool) => pool,
-            Err(err) => {
-                self.fail("Fakes", source, err);
-                return;
-            }
-        };
-        let cache_path = self.journal.with_file_name("fakes-cache.json");
-        let mut cache = fakes::Cache::load(&cache_path);
-        let bar = self.ui.bar(flacs.len() as u64, "fakes");
-        // A fresh analysis comes with the stamp to cache it under; a cached one without.
-        type Probe = (Result<fakes::Analysis>, Option<fakes::Stamp>);
-        let results: Vec<(&PathBuf, Option<Probe>)> = pool.install(|| {
-            flacs
-                .par_iter()
-                .map(|track| {
-                    if self.cancelled() {
-                        return (*track, None);
-                    }
-                    let stamp = fakes::Stamp::of(track).ok();
-                    let probe = match stamp.as_ref().and_then(|s| cache.get(track, s)) {
-                        Some(analysis) => (Ok(analysis), None),
-                        None => (fakes::analyze_flac(track), stamp),
-                    };
-                    bar.inc(1);
-                    (*track, Some(probe))
-                })
-                .collect()
-        });
-        bar.finish_and_clear();
-        let mut albums: BTreeMap<&Path, Vec<(&PathBuf, fakes::Analysis)>> = BTreeMap::new();
-        let mut analyzed = 0;
-        for (track, result) in results {
-            match result {
-                Some((Ok(analysis), stamp)) => {
-                    if let Some(stamp) = stamp {
-                        analyzed += 1;
-                        cache.insert(track, stamp, analysis.clone());
-                    }
-                    let cutoff = analysis.cutoff.map_or("none".to_string(), |c| format!("{:.1} kHz", c / 1000.0));
-                    let mut grid = analysis.grid.map_or("none", |c| c.name()).to_string();
-                    if let Some(e) = analysis.evidence {
-                        // Per filterbank: dip in dB, regions agreeing with it, regions with a clear dip of their own.
-                        let s = |name: &str, s: grid::Strength| format!("{name} {:.2} {}/{}", s.iso, s.agree, s.strong);
-                        grid += &format!(
-                            " [{}; {}; {}; {}]",
-                            s("mp3", e.mp3),
-                            s("kbd", e.kbd),
-                            s("sine", e.sine),
-                            s("vorbis", e.vorbis)
-                        );
-                    }
-                    self.ui.detail(format!(
-                        "{}: {} Hz, {} of {} bits used, cutoff {cutoff}, frame grid {grid}",
-                        rel(source, track),
-                        analysis.sample_rate,
-                        analysis.used_bits,
-                        analysis.bits
-                    ));
-                    albums.entry(track.parent().unwrap_or(source)).or_default().push((track, analysis));
-                }
-                Some((Err(err), _)) => self.fail("Fakes", track, format!("{err:#}")),
-                None => {}
-            }
-        }
-        cache.prune(source, &flacs);
-        if let Err(err) = cache.save(&cache_path) {
-            self.ui.warn(format!("could not save the analyses for the next run: {err:#}"));
-        }
-        let khz = |values: &[f64]| {
-            let (low, high) = values.iter().fold((f64::MAX, f64::MIN), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
-            if (high - low).abs() < 50.0 {
-                format!("{:.1} kHz", low / 1000.0)
-            } else {
-                format!("{:.1}-{:.1} kHz", low / 1000.0, high / 1000.0)
-            }
-        };
-        let reviews_path = self.journal.with_file_name("fakes-ok.json");
-        let reviews = match fakes::Reviews::load(&reviews_path) {
-            Ok(reviews) => reviews,
-            Err(err) => {
-                self.fail("Fakes", &reviews_path, format!("{err:#}"));
-                return;
-            }
-        };
-        let (mut suspects, mut real) = (0, 0);
-        for (album, analyses) in &albums {
-            let label = rel_or_root(album.strip_prefix(source).unwrap_or(album));
-            let total = analyses.len();
-            let (mut lossy, mut upsampled, mut padded) = (Vec::new(), Vec::new(), Vec::new());
-            // Per codec: the number of tracks and the cutoffs of those that have one.
-            let mut decoded: BTreeMap<fakes::Codec, (usize, Vec<f64>)> = BTreeMap::new();
-            let mut flagged = Vec::new();
-            for (track, analysis) in analyses {
-                let verdict = analysis.verdict();
-                if verdict == fakes::Verdict::Clean {
-                    continue;
-                }
-                if reviews.is_real(analysis.md5.as_deref()) {
-                    real += 1;
-                    continue;
-                }
-                let what = match verdict {
-                    fakes::Verdict::Decoded { codec, cutoff } => {
-                        let entry = decoded.entry(codec).or_default();
-                        entry.0 += 1;
-                        entry.1.extend(cutoff);
-                        match cutoff {
-                            Some(c) => format!("{} frame grid, cut off at {:.1} kHz", codec.name(), c / 1000.0),
-                            None => format!("{} frame grid", codec.name()),
-                        }
-                    }
-                    fakes::Verdict::CutoffOnly { cutoff } => {
-                        lossy.push(cutoff);
-                        format!("cut off at {:.1} kHz, no frame grid", cutoff / 1000.0)
-                    }
-                    fakes::Verdict::Upsampled { cutoff } => {
-                        upsampled.push((cutoff, analysis.sample_rate));
-                        format!("nothing above {:.1} kHz", cutoff / 1000.0)
-                    }
-                    fakes::Verdict::Padded { used_bits, bits } => {
-                        padded.push((used_bits, bits));
-                        format!("{used_bits} of {bits} bits used")
-                    }
-                    fakes::Verdict::Clean => unreachable!(),
-                };
-                flagged.push((rel(album, track), what));
-            }
-            if flagged.is_empty() {
-                continue;
-            }
-            suspects += 1;
-            let median = |values: &[f64]| {
-                let mut sorted = values.to_vec();
-                sorted.sort_by(f64::total_cmp);
-                sorted[sorted.len() / 2]
-            };
-            let mut notes = Vec::new();
-            for (codec, (count, cutoffs)) in &decoded {
-                let detail = match codec {
-                    fakes::Codec::Mp3 if cutoffs.len() * 2 > *count => {
-                        format!(" (cut off at {}, like {})", khz(cutoffs), fakes::bitrate_guess(median(cutoffs)))
-                    }
-                    fakes::Codec::Mp3 => " (224 kbit/s or more, or VBR)".to_string(),
-                    _ => String::new(),
-                };
-                notes.push(format!("{count} of {total} tracks decoded from {}{detail}", codec.name()));
-            }
-            if !lossy.is_empty() {
-                notes.push(format!(
-                    "{} of {total} tracks cut off at {} like {}, without a frame grid (a weaker sign: maybe a real low-passed master)",
-                    lossy.len(),
-                    khz(&lossy),
-                    fakes::bitrate_guess(median(&lossy))
-                ));
-            }
-            if !upsampled.is_empty() {
-                let cutoffs: Vec<f64> = upsampled.iter().map(|(c, _)| *c).collect();
-                notes.push(format!(
-                    "{} of {total} tracks are {} kHz with nothing above {}: upsampled from 44.1 or 48 kHz",
-                    upsampled.len(),
-                    upsampled[0].1 / 1000,
-                    khz(&cutoffs)
-                ));
-            }
-            if let Some((used, bits)) = padded.first() {
-                notes.push(format!("{} of {total} tracks are {bits}-bit with only {used} bits used", padded.len()));
-            }
-            // Name the tracks unless the whole album is suspect.
-            if flagged.len() == total {
-                flagged.clear();
-            }
-            self.ui.warn_tree(&label, &notes, &flagged);
-        }
-        let checked: usize = albums.values().map(Vec::len).sum();
-        let reused = checked - analyzed;
-        let note = if reused > 0 {
-            format!(" ({reused} unchanged since an earlier check, not decoded again)")
-        } else {
-            String::new()
-        };
-        let real = if real > 0 { format!(", {real} tracks hidden by --mark-ok") } else { String::new() };
-        if suspects > 0 {
-            self.ui.plain("");
-        }
-        self.ui.info(format!(
-            "fakes: {checked} FLAC tracks in {} albums checked{note}, {suspects} albums suspect{real}",
-            albums.len()
-        ));
-        if suspects > 0 {
-            self.ui.info(
-                "a frame grid is near proof; check the rest in a spectrogram, and hide real ones with `korg fakes --mark-ok ALBUM-OR-TRACK`",
-            );
-        }
-    }
-
     fn check(&self, source: &Path, dest: &Path, tracks: &[PathBuf], opts: &Options) {
         let fix = opts.fix && !opts.dry_run;
         let albums = group_albums(tracks);
         let relatives: BTreeSet<PathBuf> =
             albums.keys().map(|album| album.strip_prefix(source).unwrap_or(album).to_path_buf()).collect();
+        if let Err(err) = self.report_orphans(dest, &relatives) {
+            self.fail("Check", dest, format!("{err:#}"));
+            return;
+        }
         let (mut compared, mut differ, mut not_encoded, mut unfinished, mut marked) = (0, 0, 0, 0, 0);
         let bar = self.ui.bar(albums.len() as u64, "check");
         for (album, members) in &albums {
@@ -709,18 +540,22 @@ impl<'a> Pipeline<'a> {
             bar.inc(1);
             let relative = album.strip_prefix(source).unwrap_or(album);
             let label = rel_or_root(relative);
-            match album_state(source, dest, album) {
-                AlbumState::New => {
+            match album_state(dest, relative) {
+                Err(err) => {
+                    self.fail("Check", album, format!("{err:#}"));
+                    continue;
+                }
+                Ok(AlbumState::New) => {
                     not_encoded += 1;
                     self.ui.detail(format!("not encoded yet: {label}"));
                     continue;
                 }
-                AlbumState::Incomplete => {
+                Ok(AlbumState::Incomplete) => {
                     unfinished += 1;
                     self.ui.detail(format!("unfinished, the next run finishes it: {label}"));
                     continue;
                 }
-                AlbumState::Done => {}
+                Ok(AlbumState::Done) => {}
             }
             bar.set_message(label.clone());
             compared += 1;
@@ -764,6 +599,9 @@ impl<'a> Pipeline<'a> {
             if !fix {
                 continue;
             }
+            if self.cancelled() {
+                break;
+            }
             match check::fix(source, dest, &found) {
                 Ok(done) => {
                     marked += usize::from(done.marked);
@@ -778,9 +616,6 @@ impl<'a> Pipeline<'a> {
             }
         }
         bar.finish_and_clear();
-        for orphan in check::orphans(dest, &relatives) {
-            self.ui.warn(format!("{}: no source album (delete it by hand if it is stale)", orphan.display()));
-        }
         self.ui.info(format!(
             "check: {compared} albums compared, {differ} differ, {not_encoded} not encoded yet, {unfinished} unfinished"
         ));
@@ -791,6 +626,16 @@ impl<'a> Pipeline<'a> {
             self.ui
                 .info(format!("{marked} albums marked: the next `korg run` or `korg encode` encodes what is missing"));
         }
+    }
+
+    fn report_orphans(&self, dest: &Path, albums: &BTreeSet<PathBuf>) -> Result<()> {
+        for orphan in check::orphans_until(dest, albums, || self.cancelled())? {
+            if self.cancelled() {
+                break;
+            }
+            self.ui.warn(format!("{}: no source album (left unchanged)", rel_or_root(&orphan)));
+        }
+        Ok(())
     }
 
     fn encode(
@@ -806,17 +651,31 @@ impl<'a> Pipeline<'a> {
         let albums = group_albums(tracks);
         let mut todo = Vec::new();
         for (album, members) in albums {
+            if self.cancelled() {
+                return affected;
+            }
             let relative = album.strip_prefix(source).unwrap_or(album).to_path_buf();
-            let state = album_state(source, dest, album);
+            let state = match album_state(dest, &relative) {
+                Ok(state) => state,
+                Err(err) => {
+                    self.fail("Encode", album, format!("{err:#}"));
+                    continue;
+                }
+            };
             if state == AlbumState::Done {
                 counts.skipped_albums += 1;
-                self.ui.detail(format!("skip {} (destination folder exists)", rel_or_root(&relative)));
+                self.ui.detail(format!("skip {} (already encoded)", rel_or_root(&relative)));
                 continue;
             }
             // Tracks an earlier, unfinished run already put in place are kept.
             let size = members.len();
-            let pending: Vec<&PathBuf> =
-                members.into_iter().filter(|track| !target_for(source, dest, track).exists()).collect();
+            let pending = match pending_tracks(source, dest, &relative, members) {
+                Ok(pending) => pending,
+                Err(err) => {
+                    self.fail("Encode", album, format!("{err:#}"));
+                    continue;
+                }
+            };
             if state == AlbumState::Incomplete {
                 let verb = if opts.dry_run { "would resume" } else { "resume" };
                 self.ui.info(format!(
@@ -830,15 +689,16 @@ impl<'a> Pipeline<'a> {
             todo.push((relative, size, pending, state));
         }
         if counts.skipped_albums > 0 {
-            self.ui.info(format!("{} albums skipped: destination folder exists", counts.skipped_albums));
+            self.ui.info(format!("{} albums skipped: already encoded", counts.skipped_albums));
         }
         let total: usize = todo.iter().map(|(_, _, pending, _)| pending.len()).sum();
         self.ui.event("plan", format!("Albums: {} · Tracks: {total}", todo.len()));
-        if opts.dry_run {
+        if opts.dry_run || todo.is_empty() {
             return affected;
         }
         let Some(encoder) = encoder else { return affected };
-        let pool = match rayon::ThreadPoolBuilder::new().num_threads(opts.jobs).build() {
+        let max_tracks = todo.iter().map(|(_, _, pending, _)| pending.len()).max().unwrap_or(0).max(1);
+        let pool = match rayon::ThreadPoolBuilder::new().num_threads(opts.jobs.min(max_tracks)).build() {
             Ok(pool) => pool,
             Err(err) => {
                 self.fail("Encode", source, err);
@@ -853,11 +713,20 @@ impl<'a> Pipeline<'a> {
             let label = rel_or_root(&relative);
             self.ui.event("album", &label);
             bar.set_message(label.clone());
-            let marker = dest.join(&relative).join(INCOMPLETE_MARKER);
+            // A long import can leave a gap between planning and writing this album.
+            if let Err(err) = library_folder(dest, &relative) {
+                self.fail("Encode", &dest.join(&relative), format!("{err:#}"));
+                bar.inc(pending.len() as u64);
+                continue;
+            }
+            let folder = dest.join(&relative);
+            let marker = folder.join(INCOMPLETE_MARKER);
             if state == AlbumState::Incomplete
-                && let Err(err) = remove_leftovers(&dest.join(&relative))
+                && let Err(err) = remove_leftovers(&folder)
             {
-                self.fail("Encode", &dest.join(&relative), format!("remove temporary files: {err:#}"));
+                self.fail("Encode", &folder, format!("remove temporary files: {err:#}"));
+                bar.inc(pending.len() as u64);
+                continue;
             }
             if let Err(err) = atomic_write(&marker, MARKER_TEXT.as_bytes()) {
                 self.fail("Encode", &marker, format!("{err:#}"));
@@ -872,7 +741,7 @@ impl<'a> Pipeline<'a> {
                     break;
                 }
                 let target = target_for(source, dest, track);
-                match fs::read(track).map_err(anyhow::Error::from).and_then(|data| atomic_write(&target, &data)) {
+                match copy_new(track, &target) {
                     Ok(()) => counts.copied_mp3 += 1,
                     Err(err) => {
                         complete = false;
@@ -890,7 +759,7 @@ impl<'a> Pipeline<'a> {
                             return None;
                         }
                         let target = target_for(source, dest, track);
-                        let result = encoder.encode(track, &target);
+                        let result = encoder.encode_cancellable(track, &target, || self.cancelled());
                         bar.inc(1);
                         self.ui.event("progress", format!("Encoding {}/{total}", bar.position()));
                         Some(result)
@@ -909,7 +778,7 @@ impl<'a> Pipeline<'a> {
                             self.ui.warn(warning);
                         }
                     }
-                    // Ctrl+C reaches opusenc too: tracks it killed are unfinished, not broken.
+                    // A cancelled track can be retried on the next import.
                     Some(Err(_)) if self.cancelled() => complete = false,
                     Some(Err(err)) => {
                         complete = false;
@@ -936,8 +805,9 @@ impl<'a> Pipeline<'a> {
     fn assets(&self, source: &Path, dest: &Path, dry_run: bool) {
         // Listed again on purpose: the covers step renames files and the lyrics step adds
         // new sidecars, and both must be picked up here.
-        let files = match list_files(source) {
-            Ok(files) => files,
+        let files = match list_files_until(source, || self.cancelled()) {
+            Ok(Some(files)) => files,
+            Ok(None) => return,
             Err(err) => {
                 self.fail("Copy", source, format!("{err:#}"));
                 return;
@@ -948,17 +818,16 @@ impl<'a> Pipeline<'a> {
             if self.cancelled() {
                 break;
             }
-            let target = dest.join(asset.strip_prefix(source).unwrap_or(asset));
             let outcome = (|| -> Result<bool> {
-                let data = fs::read(asset)?;
-                if fs::read(&target).is_ok_and(|existing| existing == data) {
-                    return Ok(false);
+                let relative = asset.strip_prefix(source)?;
+                library_folder(dest, relative.parent().context("missing asset folder")?)?;
+                let target = dest.join(relative);
+                let changed = sync_asset(asset, &target, dry_run)?;
+                if changed && !dry_run && asset.file_name().is_some_and(|n| n.eq_ignore_ascii_case(cover::TARGET_NAME))
+                {
+                    remove_old_cover(&target, asset)?;
                 }
-                if !dry_run {
-                    atomic_write(&target, &data)?;
-                    remove_case_duplicates(&target, asset)?;
-                }
-                Ok(true)
+                Ok(changed)
             })();
             match outcome {
                 Ok(true) => {
@@ -974,11 +843,20 @@ impl<'a> Pipeline<'a> {
     }
 
     fn gain(&self, source: &Path, dest: &Path, affected: &BTreeSet<PathBuf>, rsgain: Option<&Path>, opts: &Options) {
-        let dry_run = opts.dry_run;
+        for root in [source, dest] {
+            if let Err(err) = gain::check_library(root, || self.cancelled()) {
+                self.fail("ReplayGain", root, format!("{err:#}"));
+                return;
+            }
+            if self.cancelled() {
+                return;
+            }
+        }
         let commands = gain::rsgain_commands(source, dest, opts.rescan_gain);
-        if dry_run {
+        let display = |args: &[std::ffi::OsString]| args.join(std::ffi::OsStr::new(" ")).to_string_lossy().into_owned();
+        if opts.dry_run {
             for args in &commands {
-                self.ui.info(format!("would run: rsgain {}", args.join(" ")));
+                self.ui.info(format!("would run: rsgain {}", display(args)));
             }
             return;
         }
@@ -995,7 +873,7 @@ impl<'a> Pipeline<'a> {
             if self.cancelled() {
                 break;
             }
-            self.ui.info(format!("rsgain {}", args.join(" ")));
+            self.ui.info(format!("rsgain {}", display(args)));
             match self.ui.suspend(|| gain::run_scan(rsgain, args, self.ui.job.is_some(), || self.cancelled())) {
                 Ok(()) => self.ui.ok(format!("ReplayGain done: {}", root.display())),
                 // Ctrl+C reaches rsgain too: a scan it stopped is not a failure.
@@ -1003,23 +881,6 @@ impl<'a> Pipeline<'a> {
                 Err(err) => self.fail("ReplayGain", root, format!("{err:#}")),
             }
         }
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum LrcState {
-    Missing,
-    Untimed,
-    Valid,
-}
-
-fn lrc_state(track: &Path) -> LrcState {
-    match fs::read(track.with_extension("lrc")) {
-        Ok(bytes) => {
-            let text = String::from_utf8_lossy(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes)).into_owned();
-            if lyrics::has_timestamps(&text) { LrcState::Valid } else { LrcState::Untimed }
-        }
-        Err(_) => LrcState::Missing,
     }
 }
 
@@ -1040,52 +901,72 @@ pub(crate) enum AlbumState {
     Done,
 }
 
-pub(crate) fn album_state(source: &Path, dest: &Path, album: &Path) -> AlbumState {
-    let target = dest.join(album.strip_prefix(source).unwrap_or(album));
-    if target.join(INCOMPLETE_MARKER).is_file() {
-        AlbumState::Incomplete
-    } else if destination_exists(source, dest, album) {
-        AlbumState::Done
-    } else {
-        AlbumState::New
+fn album_state(dest: &Path, relative: &Path) -> Result<AlbumState> {
+    if !library_folder(dest, relative)? {
+        return Ok(AlbumState::New);
     }
+    let target = dest.join(relative);
+    if regular_file(&target.join(INCOMPLETE_MARKER))? {
+        return Ok(AlbumState::Incomplete);
+    }
+    // A previous run with --skip encode may have copied only the cover and lyrics.
+    for entry in fs::read_dir(&target).with_context(|| format!("read {}", target.display()))? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() && check::is_encoded_audio(&entry.path()) {
+            return Ok(AlbumState::Done);
+        }
+    }
+    Ok(AlbumState::New)
 }
 
-/// Deletes temporary files and folders (`.korg-*`) a killed run left in an unfinished album.
-/// Safe because the library lock keeps any other korg out of this folder.
+/// Only remove known work files. Older encoders used the broader ".korg-" prefix,
+/// which can also match unrelated files and folders in a library.
 fn remove_leftovers(album: &Path) -> Result<()> {
     for entry in fs::read_dir(album)? {
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if !name.starts_with(".korg-") || name == INCOMPLETE_MARKER {
+        let Some(suffix) = name.strip_prefix(TEMP_PREFIX).or_else(|| name.strip_prefix(".korg-")) else {
+            continue;
+        };
+        let (id, ext) = suffix.split_once('.').unwrap_or((suffix, ""));
+        if id.len() != 6 || !id.bytes().all(|c| c.is_ascii_alphanumeric()) {
             continue;
         }
-        if entry.file_type()?.is_dir() {
-            fs::remove_dir_all(entry.path())?;
-        } else {
+        let kind = entry.file_type()?;
+        if kind.is_file() && name.starts_with(TEMP_PREFIX) && matches!(ext, "" | "opus" | "mp3") {
             fs::remove_file(entry.path())?;
+        } else if kind.is_dir() && ext.is_empty() {
+            let files = fs::read_dir(entry.path())?.collect::<std::io::Result<Vec<_>>>()?;
+            if files.iter().all(|file| {
+                file.file_type().is_ok_and(|kind| kind.is_file())
+                    && matches!(file.file_name().to_str(), Some("input.flac" | "output.opus" | "ready.opus"))
+            }) && (!files.is_empty() || name.starts_with(TEMP_PREFIX))
+            {
+                for file in files {
+                    fs::remove_file(file.path())?;
+                }
+                fs::remove_dir(entry.path())?;
+            }
         }
     }
     Ok(())
 }
 
-/// Deletes files next to `target` whose names differ from it only in letter case, such as a
-/// `Cover.JPG` copied before the covers step renamed the source to `cover.jpg`. On a
-/// case-insensitive file system those are the same file and stay, and so does a name that
-/// the source folder of `asset` has too.
-fn remove_case_duplicates(target: &Path, asset: &Path) -> Result<()> {
+/// Only normalized covers can leave an obsolete spelling. Keep destination
+/// lyrics and booklets until the user explicitly reviews them.
+fn remove_old_cover(target: &Path, asset: &Path) -> Result<()> {
     let (Some(folder), Some(name), Some(origin)) = (target.parent(), target.file_name(), asset.parent()) else {
         return Ok(());
     };
-    let lower = name.to_string_lossy().to_lowercase();
     for entry in fs::read_dir(folder)? {
         let entry = entry?;
         let other = entry.file_name();
         if other != name
-            && other.to_string_lossy().to_lowercase() == lower
-            && !origin.join(&other).exists()
-            && !same_file::is_same_file(entry.path(), target).unwrap_or(true)
+            && other.eq_ignore_ascii_case(cover::TARGET_NAME)
+            && entry.file_type()?.is_file()
+            && !regular_file(&origin.join(&other))?
+            && !same_file::is_same_file(entry.path(), target)?
         {
             fs::remove_file(entry.path())?;
         }
@@ -1110,34 +991,65 @@ pub(crate) fn target_for(source: &Path, dest: &Path, track: &Path) -> PathBuf {
     if is_mp3(track) { target } else { target.with_extension("opus") }
 }
 
-/// An album is skipped when its destination folder already exists. Tracks that sit directly in
-/// the source root share the destination root, which always exists, so for them the
-/// presence of encoded audio there is the signal instead.
-fn destination_exists(source: &Path, dest: &Path, album: &Path) -> bool {
-    let target = dest.join(album.strip_prefix(source).unwrap_or(album));
-    if album != source {
-        return target.is_dir();
+fn pending_tracks<'a>(
+    source: &Path,
+    dest: &Path,
+    relative: &Path,
+    tracks: Vec<&'a PathBuf>,
+) -> Result<Vec<&'a PathBuf>> {
+    let mut pending = Vec::new();
+    let mut targets = BTreeSet::new();
+    for track in tracks {
+        let target = target_for(source, dest, track);
+        if !targets.insert(target.clone()) {
+            bail!("Multiple sources for {}", target.display());
+        }
+        if !regular_file(&target)? {
+            pending.push(track);
+        }
     }
-    fs::read_dir(&target).is_ok_and(|entries| {
-        entries.flatten().any(|e| {
-            let name = e.file_name().to_string_lossy().to_lowercase();
-            name.ends_with(".opus") || name.ends_with(".mp3")
-        })
-    })
+    // On a case-insensitive disk, two different source names can resolve to one
+    // existing file. Never clear the marker until each track has its own output.
+    if targets.len() > pending.len() + 1 {
+        for track in &pending {
+            targets.remove(&target_for(source, dest, track));
+        }
+        check::unmatched_outputs(&dest.join(relative), targets)?;
+    }
+    Ok(pending)
 }
 
 /// `korg fakes --mark-ok/--unmark`: marks every FLAC in each target (a track or a folder,
 /// relative to the source or to the current folder) as real, or removes the mark.
 pub fn mark_fakes(ui: &Ui, source: &Path, targets: &[PathBuf], real: bool, reviews_path: &Path) -> Result<()> {
+    update_marks(ui, source, targets, real, reviews_path, false).map(|_| ())
+}
+
+pub(crate) fn update_marks(
+    ui: &Ui,
+    source: &Path,
+    targets: &[PathBuf],
+    real: bool,
+    reviews_path: &Path,
+    dry_run: bool,
+) -> Result<Outcome> {
     let source = resolve_path(source)?;
+    let _lock = if dry_run { None } else { Some(crate::fsutil::lock_state(reviews_path)?) };
     let mut reviews = fakes::Reviews::load(reviews_path)?;
+    let mut updates = Vec::new();
     for target in targets {
-        let path = [source.join(target), resolve_path(target)?]
-            .into_iter()
-            .find(|p| p.exists())
-            .with_context(|| format!("{} not found in {} or the current folder", target.display(), source.display()))?;
+        let mut path = source.join(target);
+        if !path.try_exists()? {
+            path = resolve_path(target)?;
+            if !path.try_exists()? {
+                bail!("{} not found in {} or the current folder", target.display(), source.display());
+            }
+        }
         let flacs: Vec<PathBuf> = if path.is_dir() {
-            list_files(&path)?.into_iter().filter(|p| is_track(p) && !is_mp3(p)).collect()
+            let Some(files) = list_files_until(&path, || ui.cancelled())? else {
+                return Ok(Outcome::Cancelled);
+            };
+            files.into_iter().filter(|p| is_track(p) && !is_mp3(p)).collect()
         } else {
             vec![path.clone()]
         };
@@ -1146,6 +1058,9 @@ pub fn mark_fakes(ui: &Ui, source: &Path, targets: &[PathBuf], real: bool, revie
         }
         let mut changed = 0;
         for flac in &flacs {
+            if ui.cancelled() {
+                return Ok(Outcome::Cancelled);
+            }
             match fakes::audio_md5(flac)? {
                 Some(md5) => changed += usize::from(reviews.set(&md5, real, flac)),
                 None => ui.warn(format!(
@@ -1154,31 +1069,48 @@ pub fn mark_fakes(ui: &Ui, source: &Path, targets: &[PathBuf], real: bool, revie
                 )),
             }
         }
-        reviews.save(reviews_path)?;
-        let what = if real { "newly marked as real" } else { "unmarked" };
-        ui.ok(format!(
-            "{}: {changed} of {} tracks {what}",
-            rel_or_root(path.strip_prefix(&source).unwrap_or(&path)),
-            flacs.len()
-        ));
+        updates.push((rel_or_root(path.strip_prefix(&source).unwrap_or(&path)), changed, flacs.len()));
     }
-    Ok(())
+    // Validate the entire list before publishing any changes.
+    if ui.cancelled() {
+        return Ok(Outcome::Cancelled);
+    }
+    if !dry_run && updates.iter().any(|(_, changed, _)| *changed > 0) {
+        reviews.save(reviews_path)?;
+    }
+    for (label, changed, count) in updates {
+        let what = if real { "newly marked as real" } else { "unmarked" };
+        if dry_run {
+            ui.info(format!("{label}: {changed} of {count} tracks would be {what}"));
+        } else {
+            ui.ok(format!("{label}: {changed} of {count} tracks {what}"));
+        }
+    }
+    Ok(Outcome::Clean)
 }
 
 /// Every file below `root`, sorted, without hidden files and folders: those are never music
 /// but can look like it (macOS `._01.flac` resource forks, old versions in Syncthing's
 /// `.stversions`), and they include korg's own temporary files.
 pub fn list_files(root: &Path) -> Result<Vec<PathBuf>> {
+    list_files_until(root, || false)?.context("File scan cancelled")
+}
+
+/// A partial walk must never be treated as evidence that a source file was deleted.
+pub(crate) fn list_files_until(root: &Path, cancelled: impl Fn() -> bool) -> Result<Option<Vec<PathBuf>>> {
     let mut files = Vec::new();
     let visible =
         |entry: &walkdir::DirEntry| entry.depth() == 0 || !entry.file_name().to_string_lossy().starts_with('.');
-    for entry in WalkDir::new(root).sort_by_file_name().into_iter().filter_entry(visible) {
+    for (i, entry) in WalkDir::new(root).sort_by_file_name().into_iter().filter_entry(visible).enumerate() {
+        if i % 128 == 0 && cancelled() {
+            return Ok(None);
+        }
         let entry = entry?;
         if entry.file_type().is_file() {
             files.push(entry.into_path());
         }
     }
-    Ok(files)
+    Ok((!cancelled()).then_some(files))
 }
 
 fn extension(path: &Path) -> String {
@@ -1222,34 +1154,32 @@ mod tests {
     }
 
     #[test]
-    fn root_level_albums_are_skipped_only_when_encoded_audio_exists() {
+    fn only_albums_with_encoded_audio_are_skipped() {
         let dir = tempfile::tempdir().unwrap();
-        let (source, dest) = (dir.path().join("src"), dir.path().join("dst"));
-        fs::create_dir_all(&source).unwrap();
-        fs::create_dir_all(&dest).unwrap();
-        assert!(!destination_exists(&source, &dest, &source));
-        fs::write(dest.join("a.opus"), "x").unwrap();
-        assert!(destination_exists(&source, &dest, &source));
-        assert!(!destination_exists(&source, &dest, &source.join("album")));
-        fs::create_dir_all(dest.join("album")).unwrap();
-        assert!(destination_exists(&source, &dest, &source.join("album")));
+        let dest = dir.path();
+        for relative in [Path::new(""), Path::new("artist/album")] {
+            let folder = dest.join(relative);
+            assert_eq!(album_state(dest, relative).unwrap(), AlbumState::New);
+            fs::create_dir_all(folder.join("folder.mp3")).unwrap();
+            fs::write(folder.join("cover.jpg"), "x").unwrap();
+            fs::write(folder.join("._01.opus"), "x").unwrap();
+            assert_eq!(album_state(dest, relative).unwrap(), AlbumState::New);
+            fs::write(folder.join("a.opus"), "x").unwrap();
+            assert_eq!(album_state(dest, relative).unwrap(), AlbumState::Done);
+        }
     }
 
     #[test]
     fn unfinished_albums_are_not_skipped() {
         let dir = tempfile::tempdir().unwrap();
-        let (source, dest) = (dir.path().join("src"), dir.path().join("dst"));
-        let album = source.join("album");
-        fs::create_dir_all(dest.join("album")).unwrap();
-        assert_eq!(album_state(&source, &dest, &album), AlbumState::Done);
-        fs::write(dest.join("album").join(INCOMPLETE_MARKER), "").unwrap();
-        assert_eq!(album_state(&source, &dest, &album), AlbumState::Incomplete);
-        assert_eq!(album_state(&source, &dest, &source.join("other")), AlbumState::New);
-        // Root-level tracks: the marker wins over encoded audio already in the destination root.
-        fs::write(dest.join("a.opus"), "x").unwrap();
-        assert_eq!(album_state(&source, &dest, &source), AlbumState::Done);
-        fs::write(dest.join(INCOMPLETE_MARKER), "").unwrap();
-        assert_eq!(album_state(&source, &dest, &source), AlbumState::Incomplete);
+        let dest = dir.path();
+        for relative in [Path::new(""), Path::new("album")] {
+            let folder = dest.join(relative);
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("a.opus"), "x").unwrap();
+            fs::write(folder.join(INCOMPLETE_MARKER), "").unwrap();
+            assert_eq!(album_state(dest, relative).unwrap(), AlbumState::Incomplete);
+        }
     }
 
     #[test]
@@ -1258,13 +1188,42 @@ mod tests {
         let album = dir.path();
         fs::create_dir_all(album.join(".korg-AbC123")).unwrap();
         fs::write(album.join(".korg-AbC123/output.opus"), "x").unwrap();
-        for name in [".korg-XyZ", INCOMPLETE_MARKER, "01.opus", ".hidden"] {
+        fs::create_dir(album.join(".korg-backup")).unwrap();
+        fs::write(album.join(".korg-backup/keep.flac"), "keep").unwrap();
+        for name in
+            [".korg-tmp-XyZ123", ".korg-tmp-XyZ345.opus", ".korg-notes", INCOMPLETE_MARKER, "01.opus", ".hidden"]
+        {
             fs::write(album.join(name), "x").unwrap();
         }
         remove_leftovers(album).unwrap();
         let mut left: Vec<_> = fs::read_dir(album).unwrap().map(|e| e.unwrap().file_name()).collect();
         left.sort();
-        assert_eq!(left, [".hidden", INCOMPLETE_MARKER, "01.opus"]);
+        assert_eq!(left, [".hidden", ".korg-backup", INCOMPLETE_MARKER, ".korg-notes", "01.opus"]);
+        assert_eq!(fs::read(album.join(".korg-backup/keep.flac")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn a_cancelled_review_batch_never_publishes_any_marks() {
+        let dir = tempfile::tempdir().unwrap();
+        let ui = Ui::with_job(false, Some(dir.path())).unwrap();
+        let status: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.path().join("status.json")).unwrap()).unwrap();
+        fs::write(dir.path().join("cancel"), status["id"].as_str().unwrap()).unwrap();
+        let marks = dir.path().join("fakes-ok.json");
+        let outcome = update_marks(&ui, dir.path(), &[PathBuf::from(".")], true, &marks, false).unwrap();
+        assert_eq!(outcome, Outcome::Cancelled);
+        assert!(!marks.exists());
+    }
+
+    #[test]
+    fn cancelled_walk_does_not_expose_a_partial_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = std::cell::Cell::new(true);
+        for i in 0..150 {
+            fs::write(dir.path().join(format!("{i}.mp3")), "audio").unwrap();
+        }
+        assert!(list_files_until(dir.path(), || !first.replace(false)).unwrap().is_none());
+        assert_eq!(list_files(dir.path()).unwrap().len(), 150);
     }
 
     #[test]

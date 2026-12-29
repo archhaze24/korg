@@ -5,19 +5,87 @@
 //! rename is journaled first, so an interrupted run can be undone with `korg restore-names`.
 
 use std::collections::BTreeSet;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use uuid::Uuid;
+use walkdir::WalkDir;
 
 use crate::fsutil::atomic_write;
 
 const AUDIO_EXTENSIONS: [&str; 3] = ["flac", "mp3", "opus"];
+// Easy Mode can tag formats that korg does not import, too.
+const RSGAIN_EXTENSIONS: &[&str] = &[
+    "flac", "ogg", "oga", "spx", "opus", "mp2", "mp3", "mp4", "m4a", "wma", "wv", "ape", "wav", "dsf", "tak", "mka",
+    "mkv", "webm", "aiff", "aif", "snd",
+];
+
+/// Easy Mode walks the entire tree, including hidden files and linked folders.
+/// Check both roots before letting rsgain write any tags or shortening names.
+pub(crate) fn check_library(root: &Path, cancelled: impl Fn() -> bool) -> Result<()> {
+    if !root.try_exists()? {
+        return Ok(()); // A preview can have no destination yet.
+    }
+    for entry in WalkDir::new(root).min_depth(1) {
+        if cancelled() {
+            break;
+        }
+        let entry = entry?;
+        let path = entry.path();
+        let kind = entry.file_type();
+        if kind.is_dir() {
+            continue;
+        }
+        let audio = path.extension().is_some_and(|ext| RSGAIN_EXTENSIONS.iter().any(|e| ext.eq_ignore_ascii_case(e)));
+        // A linked folder can have any name, even one without an audio extension.
+        if kind.is_symlink() && (audio || !fs::metadata(path).is_ok_and(|m| m.is_file())) {
+            bail!(
+                "rsgain can follow the link at {}. Move it outside the library or use run --skip gain",
+                path.display()
+            );
+        }
+        if !audio {
+            continue;
+        }
+        ensure!(kind.is_file(), "Expected an audio file at {}", path.display());
+        let hidden = path.strip_prefix(root)?.iter().any(|name| name.to_string_lossy().starts_with('.'));
+        if hidden {
+            // External Mac volumes often store metadata in ._track.flac.
+            // Only a real AppleDouble header (RFC 1740) identifies a sidecar.
+            let mut magic = [0; 4];
+            if entry.file_name().to_string_lossy().starts_with("._")
+                && fs::File::open(path)?.read_exact(&mut magic).is_ok()
+                && magic == [0, 5, 0x16, 7]
+            {
+                continue;
+            }
+            bail!(
+                "rsgain can change hidden audio at {}. Move it outside the library or use run --skip gain",
+                path.display()
+            );
+        }
+        #[cfg(unix)]
+        let links = {
+            use std::os::unix::fs::MetadataExt;
+            entry.metadata()?.nlink()
+        };
+        #[cfg(windows)]
+        let links = winapi_util::file::information(fs::File::open(path)?)?.number_of_links();
+        #[cfg(any(unix, windows))]
+        ensure!(
+            links == 1,
+            "rsgain can change other hard links to {}. Use run --skip gain to keep them unchanged",
+            path.display()
+        );
+    }
+    Ok(())
+}
 
 /// Location of the rename journal: one fixed file per user, so `restore-names` needs no arguments.
 pub fn journal_path() -> PathBuf {
@@ -67,7 +135,7 @@ pub fn shorten_for_replaygain(source: &Path, dest: &Path, affected: &BTreeSet<Pa
     for relative in albums {
         for root in [source, dest] {
             let album = root.join(relative);
-            if !album.is_dir() {
+            if !crate::fsutil::library_folder(root, relative)? {
                 continue;
             }
             let short_album = if album == root {
@@ -85,7 +153,10 @@ pub fn shorten_for_replaygain(source: &Path, dest: &Path, affected: &BTreeSet<Pa
             files.sort();
             for track in files {
                 let extension = track.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-                if track.is_file() && AUDIO_EXTENSIONS.contains(&extension.as_str()) {
+                if AUDIO_EXTENSIONS.contains(&extension.as_str())
+                    && !track.file_name().unwrap_or_default().to_string_lossy().starts_with('.')
+                    && crate::fsutil::regular_file(&track)?
+                {
                     movement(&track, &short_album.join(format!("{}.{extension}", short_name())))?;
                 }
             }
@@ -130,28 +201,33 @@ pub fn restore_names(journal: &Path) -> Result<()> {
 /// Unless `rescan` is set, `-S` skips folders whose tracks all have gain tags already, so only
 /// new or unfinished albums are scanned. rsgain still rescans a whole folder when any one of
 /// its tracks lacks tags, so album gain stays correct.
-pub fn rsgain_commands(source: &Path, dest: &Path, rescan: bool) -> [Vec<String>; 2] {
+pub fn rsgain_commands(source: &Path, dest: &Path, rescan: bool) -> [Vec<OsString>; 2] {
     let skip: &[&str] = if rescan { &[] } else { &["-S"] };
-    let base = |extra: &[&str], root: &Path| -> Vec<String> {
+    let base = |extra: &[&str], root: &Path| -> Vec<OsString> {
         // The parallel scheduler in rsgain 3.8 can hang even on a second, empty scan.
         ["easy"]
             .into_iter()
             .chain(skip.iter().copied())
             .chain(extra.iter().copied())
-            .map(String::from)
-            .chain([root.display().to_string()])
+            .map(OsString::from)
+            .chain([root.as_os_str().to_owned()])
             .collect()
     };
     [base(&[], source), base(&["-p", "opus"], dest)]
 }
 
 /// Runs one `rsgain` scan with its output going straight to the terminal.
-pub fn run_rsgain(rsgain: &Path, args: &[String]) -> Result<()> {
+pub fn run_rsgain(rsgain: &Path, args: &[impl AsRef<OsStr>]) -> Result<()> {
     run_scan(rsgain, args, false, || false)
 }
 
-pub(crate) fn run_scan(rsgain: &Path, args: &[String], machine: bool, cancelled: impl Fn() -> bool) -> Result<()> {
-    let mut command = Command::new(rsgain);
+pub(crate) fn run_scan(
+    rsgain: &Path,
+    args: &[impl AsRef<OsStr>],
+    machine: bool,
+    cancelled: impl Fn() -> bool,
+) -> Result<()> {
+    let mut command = crate::tools::command(rsgain);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -160,7 +236,6 @@ pub(crate) fn run_scan(rsgain: &Path, args: &[String], machine: bool, cancelled:
     }
     let mut child = command
         .args(args)
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -169,9 +244,9 @@ pub(crate) fn run_scan(rsgain: &Path, args: &[String], machine: bool, cancelled:
     let stderr = child.stderr.take().unwrap();
     let activity = Mutex::new(Instant::now());
     std::thread::scope(|scope| {
-        scope.spawn(|| relay(stdout, (!machine).then(std::io::stdout), &activity));
-        scope.spawn(|| relay(stderr, Some(std::io::stderr()), &activity));
-        monitor(&mut child, &activity, Duration::from_secs(600), cancelled)
+        let out = scope.spawn(|| relay(stdout, (!machine).then(std::io::stdout), &activity));
+        let err = scope.spawn(|| relay(stderr, Some(std::io::stderr()), &activity));
+        monitor(&mut child, &activity, Duration::from_secs(600), cancelled, || out.is_finished() && err.is_finished())
     })
 }
 
@@ -193,9 +268,14 @@ fn monitor(
     activity: &Mutex<Instant>,
     timeout: Duration,
     cancelled: impl Fn() -> bool,
+    drained: impl Fn() -> bool,
 ) -> Result<()> {
     let status = loop {
-        if let Some(status) = child.try_wait()? {
+        // A wrapper can exit before the scanner. Keep its process group available
+        // for cancellation until the scanner closes both pipes.
+        if drained()
+            && let Some(status) = child.try_wait()?
+        {
             break status;
         }
         let stop = cancelled();
@@ -207,7 +287,7 @@ fn monitor(
                 let _ = killpg(nix::unistd::Pid::from_raw(child.id() as i32), Signal::SIGINT);
             }
             let grace = Instant::now();
-            while child.try_wait()?.is_none() {
+            while !drained() || child.try_wait()?.is_none() {
                 if grace.elapsed() >= Duration::from_secs(2) {
                     #[cfg(unix)]
                     {
@@ -238,6 +318,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn resource_forks_are_allowed_but_hidden_tracks_with_the_same_name_are_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let fork = dir.path().join("._track.flac");
+        fs::write(&fork, [0, 5, 0x16, 7, 0, 2, 0, 0]).unwrap();
+        check_library(dir.path(), || false).unwrap();
+        fs::write(&fork, b"fLaC").unwrap();
+        assert!(check_library(dir.path(), || false).is_err());
+    }
+
+    #[test]
+    fn hard_linked_audio_blocks_gain() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("one.m4a");
+        fs::write(&file, "audio").unwrap();
+        fs::hard_link(&file, dir.path().join("two.m4a")).unwrap();
+        assert!(check_library(dir.path(), || false).is_err());
+    }
+
+    #[test]
     fn names_restore_without_changing_album_members() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -247,7 +346,7 @@ mod tests {
         for library in [&src, &dst] {
             let album = library.join(&relative);
             fs::create_dir_all(&album).unwrap();
-            for name in ["long track.flac", "another.mp3", "cover.jpg", "long track.lrc"] {
+            for name in ["long track.flac", "another.mp3", "cover.jpg", "long track.lrc", "._long track.flac"] {
                 let path = album.join(name);
                 fs::write(&path, name).unwrap();
                 expected.push((path, name));
@@ -269,7 +368,8 @@ mod tests {
                     .filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == ext))
                     .count()
             };
-            assert_eq!((count("flac"), count("mp3"), count("jpg"), count("lrc")), (1, 1, 1, 1));
+            assert!(staged[0].join("._long track.flac").is_file());
+            assert_eq!((count("flac"), count("mp3"), count("jpg"), count("lrc")), (2, 1, 1, 1));
         }
         restore_names(&journal).unwrap();
         assert!(!journal.exists());
@@ -330,11 +430,32 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn scan_keeps_non_utf8_folder_names() {
+        use std::os::unix::ffi::OsStrExt;
+        let name = OsStr::from_bytes(b"music-\xff");
+        let [first, _] = rsgain_commands(Path::new(name), Path::new("/d"), false);
+        assert_eq!(first.last().unwrap(), name);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancellation_closes_pipes_inherited_from_an_exited_wrapper() {
+        let start = Instant::now();
+        let err =
+            run_scan(Path::new("sh"), &["-c", "sleep 30 &"], true, || start.elapsed() >= Duration::from_millis(200))
+                .unwrap_err();
+        assert!(err.to_string().contains("cancelled"));
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn silent_scanner_that_ignores_interrupt_is_reaped() {
         use std::os::unix::process::CommandExt;
+        use std::process::Command;
         let mut child = Command::new("sh").args(["-c", "trap '' INT; exec sleep 30"]).process_group(0).spawn().unwrap();
         let start = Instant::now();
-        let err = monitor(&mut child, &Mutex::new(start), Duration::from_millis(200), || false).unwrap_err();
+        let err = monitor(&mut child, &Mutex::new(start), Duration::from_millis(200), || false, || true).unwrap_err();
         assert!(err.to_string().contains("No output"));
         assert!(child.try_wait().unwrap().is_some());
         assert!(start.elapsed() < Duration::from_secs(10));

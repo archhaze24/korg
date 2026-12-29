@@ -2,12 +2,11 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
 use crate::audio;
-use crate::fsutil::copy_file;
+use crate::fsutil::{TEMP_PREFIX, copy_file};
 
 /// Maximum accepted difference between source and output duration, in seconds.
 pub const MAX_DURATION_DRIFT: f64 = 0.1;
@@ -58,21 +57,22 @@ struct Run {
 }
 
 impl Encoder {
-    fn run(&self, input: &Path, output: &Path) -> Result<Run> {
-        let result = Command::new(&self.opusenc)
-            .args(["--quiet", "--bitrate", &self.bitrate.to_string(), "--vbr"])
-            .arg(input)
-            .arg(output)
-            .output()
-            .with_context(|| format!("start {}", self.opusenc.display()))?;
+    fn run(&self, input: &Path, output: &Path, cancelled: &impl Fn() -> bool) -> Result<Run> {
+        let mut cmd = crate::tools::command(&self.opusenc);
+        cmd.args(["--quiet", "--bitrate", &self.bitrate.to_string(), "--vbr"]).arg(input).arg(output);
+        let result = crate::tools::capture(&mut cmd, cancelled)?.context("Encoding cancelled")?;
         Ok(Run { success: result.status.success(), stderr: String::from_utf8_lossy(&result.stderr).into_owned() })
     }
 
-    /// Encodes `src` to `dst`. The final file appears atomically, and `dst` is untouched on failure.
+    /// Encodes `src` to a new `dst`. An existing destination is never replaced.
     pub fn encode(&self, src: &Path, dst: &Path) -> Result<Encoded> {
+        self.encode_cancellable(src, dst, || false)
+    }
+
+    pub(crate) fn encode_cancellable(&self, src: &Path, dst: &Path, cancelled: impl Fn() -> bool) -> Result<Encoded> {
         let parent = dst.parent().context("destination has no parent")?;
         fs::create_dir_all(parent)?;
-        let work = tempfile::Builder::new().prefix(".korg-").tempdir_in(parent)?;
+        let work = tempfile::Builder::new().prefix(TEMP_PREFIX).tempdir_in(parent)?;
         let original_length = audio::duration(src)?;
 
         // Tags of the source stay as they are, even after earlier ReplayGain runs: the
@@ -84,7 +84,7 @@ impl Encoder {
             audio::strip_flac_gain_tags(&input)?;
         }
         let mut output = work.path().join("output.opus");
-        let mut run = self.run(&input, &output)?;
+        let mut run = self.run(&input, &output, &cancelled)?;
         let mut short_dir = None;
         let mut used_short_path = false;
         // Retry only after a real "not found" error and only when the input exists.
@@ -93,7 +93,7 @@ impl Encoder {
             let short_input = dir.path().join("in.flac");
             copy_file(&input, &short_input)?;
             output = dir.path().join("out.opus");
-            run = self.run(&short_input, &output)?;
+            run = self.run(&short_input, &output, &cancelled)?;
             used_short_path = true;
             short_dir = Some(dir);
         }
@@ -121,7 +121,13 @@ impl Encoder {
             copy_file(&output, &staged)?;
             output = staged;
         }
-        fs::rename(&output, dst).with_context(|| format!("replace {}", dst.display()))?;
+        if cancelled() {
+            bail!("Encoding cancelled");
+        }
+        tempfile::TempPath::try_from_path(output)?
+            .persist_noclobber(dst)
+            .map_err(|e| e.error)
+            .with_context(|| format!("save {}", dst.display()))?;
         drop(short_dir);
         Ok(Encoded { used_short_path, warning })
     }

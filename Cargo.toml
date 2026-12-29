@@ -4,7 +4,6 @@ version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 exclude = [".github", "npm", "packaging", "RELEASING.md"]
-homepage = "https://github.com/archhaze24/korg"
 description = "Kirby's music organizer: tidy covers, fetch synced lyrics, encode FLAC to Opus, add ReplayGain"
 license = "MIT"
 repository = "https://github.com/archhaze24/korg"
@@ -25,7 +24,7 @@ caseless = "0.2.2"
 clap = { version = "4.6.7", features = ["derive", "env", "wrap_help"] }
 claxon = "0.4.3"
 console = "0.16.6"
-ctrlc = "3.5.2"
+ctrlc = { version = "3.5.2", features = ["termination"] }
 dirs = "7.0.0"
 dunce = "1.0.5"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
@@ -48,6 +47,9 @@ which = "8.0.6"
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31.3", features = ["signal"] }
+
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1.11"
 
 # Keep source locations in backtraces while reducing dev and test build work. The tests
 # decode audio and run the `fakes` filterbanks, which are many times slower unoptimized.

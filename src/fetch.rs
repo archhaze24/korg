@@ -1,10 +1,9 @@
 //! Fetch lyrics for a selected file or locate the playing track by its tags.
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use crate::audio::{TrackInfo, read_info};
-use crate::lyrics::{LyricsApi, find_record};
+use crate::lyrics::{LyricsApi, find_record, save_new};
 use crate::{fsutil, gain, pipeline, ui::Ui};
 use anyhow::{Result, ensure};
 
@@ -48,7 +47,7 @@ pub fn run(args: Fetch, ui: &Ui, api: &dyn LyricsApi) -> Result<ExitCode> {
         !args.artist.is_empty() && !args.title.is_empty() && !args.album.is_empty() && args.duration_ms > 0,
         "Expected title, artist, album and duration"
     );
-    let root = args.root.canonicalize()?;
+    let root = dunce::canonicalize(&args.root)?;
     ensure!(root.is_dir(), "Expected a library directory");
     let journal = gain::journal_path();
     let _lock = fsutil::lock_libraries(&journal.with_file_name("locks"), &[&root])?;
@@ -56,7 +55,7 @@ pub fn run(args: Fetch, ui: &Ui, api: &dyn LyricsApi) -> Result<ExitCode> {
     if let Some(path) = &args.file {
         ui.step(1, 2, "Checking selected file");
         ensure!(
-            path.parent() == Some(root.as_path())
+            dunce::simplified(path).parent() == Some(root.as_path())
                 && !path.file_name().unwrap_or_default().to_string_lossy().starts_with('.')
                 && supported(path),
             "Expected a visible FLAC, MP3 or Opus file directly inside --root"
@@ -67,7 +66,9 @@ pub fn run(args: Fetch, ui: &Ui, api: &dyn LyricsApi) -> Result<ExitCode> {
         return download(&[(path, info)], path, ui, api, Some(original));
     }
     ui.step(1, 2, "Matching tags");
-    let files = pipeline::list_files(&root)?;
+    let Some(files) = pipeline::list_files_until(&root, || ui.cancelled())? else {
+        return Ok(ExitCode::from(130));
+    };
     let mut tracks = Vec::new();
     for (i, path) in files.iter().enumerate() {
         if ui.cancelled() {
@@ -113,7 +114,10 @@ fn identity(path: &Path) -> Result<Identity> {
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
     let meta = path.symlink_metadata()?;
-    ensure!(meta.is_file() && path.canonicalize()? == path, "Expected a regular file at its canonical path");
+    ensure!(
+        meta.is_file() && dunce::canonicalize(path)? == dunce::simplified(path),
+        "Expected a regular file at its canonical path"
+    );
     Ok(Identity {
         modified: meta.modified()?,
         size: meta.len(),
@@ -138,7 +142,7 @@ fn download(
         }
         ui.event("progress", format!("Lyrics {}/{}", i + 1, tracks.len()));
         let sidecar = path.with_extension("lrc");
-        if sidecar.symlink_metadata().is_ok() {
+        if fsutil::regular_file(&sidecar)? {
             existing += 1;
             continue;
         }
@@ -174,13 +178,6 @@ fn download(
     }
     ui.ok(format!("Lyrics: {saved} saved, {existing} kept, {missing} unavailable"));
     Ok(ExitCode::SUCCESS)
-}
-
-fn save_new(path: &Path, text: &str) -> Result<()> {
-    let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
-    writeln!(temp, "{}", text.trim())?;
-    temp.persist_noclobber(path)?;
-    Ok(())
 }
 
 #[cfg(test)]

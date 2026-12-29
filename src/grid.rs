@@ -4,10 +4,9 @@
 //! 1024 per AAC or Vorbis long block), transforms each frame and quantizes the lines, setting
 //! many of them to zero. The decoded and re-encoded FLAC keeps that trace: running the same
 //! analysis filterbank over it, at the one frame offset that matches the encoder's grid, those
-//! lines come back at the level of 16-bit rounding noise, and at every other offset they do
-//! not. Genuine audio has no such offset, however steeply it was low-passed in mastering, so
-//! this separates a 20 kHz mastering filter from a 320 kbit/s MP3, and finds MP3 V0 and AAC
-//! at 256 kbit/s, which leave no cutoff at all.
+//! lines can fall to the level of 16-bit rounding noise. A mastering low-pass alone does
+//! not create a frame grid. This test can also find MP3 V0 and AAC at 256 kbit/s even
+//! when there is no clear cutoff.
 //!
 //! The method follows Herre and Schug (AES 2000) and the Lossless Audio Checker (Lacroix and
 //! Derrien, AES 2015). It does not find Opus (which fills empty bands instead of zeroing them,
@@ -111,36 +110,50 @@ pub struct Scan {
     pub vorbis: Strength,
 }
 
+impl Scan {
+    /// AAC and Vorbis windows respond to the same grid. Keep the strongest
+    /// window. An independent MP3 grid can survive another encode, so report
+    /// both matches in order of dip strength without inferring their history.
+    pub(crate) fn matches(&self) -> (Option<Codec>, Option<Codec>) {
+        let mdct = [(self.kbd, Codec::Aac), (self.sine, Codec::Aac), (self.vorbis, Codec::Vorbis)]
+            .into_iter()
+            .filter(|(s, _)| s.is_grid())
+            .max_by(|a, b| a.0.iso.total_cmp(&b.0.iso));
+        match (self.mp3.is_grid(), mdct) {
+            (true, Some((s, codec))) if s.iso > self.mp3.iso => (Some(codec), Some(Codec::Mp3)),
+            (true, other) => (Some(Codec::Mp3), other.map(|(_, codec)| codec)),
+            (false, other) => (other.map(|(_, codec)| codec), None),
+        }
+    }
+}
+
 /// Looks for the frame grid of a lossy codec in 44.1 or 48 kHz audio: `left` is the left (or
 /// only) channel, `side` is (left - right) / 2, empty for mono. Both should hold the same tens
 /// of seconds of music; too little audio gives `None`.
 pub fn find(left: &[f32], side: &[f32]) -> Option<Scan> {
+    if left.len() < (MDCT_NEED + STAGGER * REGIONS) * REGIONS {
+        return None;
+    }
     let scanners = Scanners::get();
     let side_silent = side.iter().all(|s| s.abs() < 0.5 / 32768.0);
     let forms: &[&[f32]] = if side_silent { &[left] } else { &[left, side] };
     let mut result = Scan::default();
     for form in forms {
-        let mp3 = scan(form, MP3_NEED, MP3_PERIOD, |seg| scanners.mp3.curve(seg))?;
+        let mp3_starts = regions(form, MP3_NEED);
+        let mp3 = scan(form, &mp3_starts, MP3_NEED, MP3_PERIOD, |seg| scanners.mp3.curve(seg));
         result.mp3 = result.mp3.stronger(Strength::of(&mp3, MP3_PERIOD));
+        // All three long windows score exactly the same samples.
+        let starts = regions(form, MDCT_NEED);
         for (mdct, slot, modulo) in [
             (&scanners.kbd, &mut result.kbd, MDCT_PERIOD),
             (&scanners.sine, &mut result.sine, MDCT_PERIOD),
             (&scanners.vorbis, &mut result.vorbis, VORBIS_MODULO),
         ] {
-            let found = scan(form, MDCT_NEED, MDCT_PERIOD, |seg| mdct.curve(seg))?;
+            let found = scan(form, &starts, MDCT_NEED, MDCT_PERIOD, |seg| mdct.curve(seg));
             *slot = slot.stronger(Strength::of(&found, modulo));
         }
     }
-    // Each MDCT window also responds to the other codec's grid, so the strongest one names it.
-    result.codec = if result.mp3.is_grid() {
-        Some(Codec::Mp3)
-    } else {
-        [(result.kbd, Codec::Aac), (result.sine, Codec::Aac), (result.vorbis, Codec::Vorbis)]
-            .into_iter()
-            .filter(|(s, _)| s.is_grid())
-            .max_by(|a, b| a.0.iso.total_cmp(&b.0.iso))
-            .map(|(_, codec)| codec)
-    };
+    result.codec = result.matches().0;
     Some(result)
 }
 
@@ -360,12 +373,12 @@ impl DctIv {
     }
 
     /// `buffer` holds m/2 values of scratch space.
-    fn process(&self, u: &[f32], buffer: &mut [Complex<f32>], out: &mut [f32]) {
+    fn process(&self, u: &[f32], buffer: &mut [Complex<f32>], scratch: &mut [Complex<f32>], out: &mut [f32]) {
         let m = u.len();
         for (n, (b, p)) in buffer.iter_mut().zip(&self.pre).enumerate() {
             *b = Complex::new(u[2 * n], u[m - 1 - 2 * n]) * p;
         }
-        self.fft.process(buffer);
+        self.fft.process_with_scratch(buffer, scratch);
         for (k, (b, p)) in buffer.iter().zip(&self.post).enumerate() {
             let y = b * p;
             out[2 * k] = y.re;
@@ -389,15 +402,17 @@ struct MdctScratch {
     windowed: Vec<f32>,
     folded: Vec<f32>,
     buffer: Vec<Complex<f32>>,
+    fft: Vec<Complex<f32>>,
     out: Vec<f32>,
 }
 
 impl MdctScratch {
-    fn new() -> Self {
+    fn new(mdct: &Mdct) -> Self {
         Self {
             windowed: vec![0.0; MDCT_SIZE],
             folded: vec![0.0; MDCT_SIZE / 2],
             buffer: vec![Complex::new(0.0, 0.0); MDCT_SIZE / 4],
+            fft: vec![Complex::default(); mdct.dct.fft.get_inplace_scratch_len()],
             out: vec![0.0; MDCT_SIZE / 2],
         }
     }
@@ -413,7 +428,7 @@ impl Mdct {
             floor: 0.0,
         };
         let noise = rounding_noise(MDCT_NEED);
-        let mut scratch = MdctScratch::new();
+        let mut scratch = MdctScratch::new(&this);
         let (mut sum, mut count) = (0f64, 0usize);
         for start in (0..MDCT_FRAMES * MDCT_PERIOD).step_by(97) {
             for v in &this.transform(&noise[start..start + MDCT_SIZE], &mut scratch)[this.lines.clone()] {
@@ -431,14 +446,14 @@ impl Mdct {
             *o = s * w;
         }
         fold(&scratch.windowed, &mut scratch.folded);
-        self.dct.process(&scratch.folded, &mut scratch.buffer, &mut scratch.out);
+        self.dct.process(&scratch.folded, &mut scratch.buffer, &mut scratch.fft, &mut scratch.out);
         &scratch.out
     }
 
     /// Mean log power of the lines at each offset.
     fn curve(&self, seg: &[f32]) -> Vec<f64> {
         let mut sums = vec![0f64; MDCT_PERIOD];
-        let mut scratch = MdctScratch::new();
+        let mut scratch = MdctScratch::new(self);
         let floor = self.floor;
         let frames = (seg.len() - MDCT_SIZE) / MDCT_PERIOD;
         let norm = (self.lines.len() * frames) as f64;
@@ -501,50 +516,55 @@ fn distance(a: usize, b: usize, n: usize) -> usize {
     ((a + n - b) % n).min((b + n - a) % n)
 }
 
-/// Starts of the regions: in each quarter of `signal`, the chunk with the most treble (the
-/// largest sum of squared differences), avoiding clipped chunks, plus a stagger per region.
-fn regions(signal: &[f32], need: usize) -> Option<Vec<usize>> {
+/// Pick the staggered window with the most treble in each quarter. Ignore clipping
+/// and silence so a flat window cannot vote for offset zero.
+fn regions(signal: &[f32], need: usize) -> Vec<usize> {
     let step = need + STAGGER * REGIONS;
     let chunks = signal.len() / step;
-    let quarter = chunks / REGIONS;
-    if quarter == 0 {
-        return None;
+    if chunks < REGIONS {
+        return Vec::new();
     }
-    let score: Vec<f64> = (0..chunks)
-        .map(|c| {
-            let chunk = &signal[c * step..(c + 1) * step];
-            let clipped = chunk.iter().filter(|s| s.abs() >= 0.999).count();
-            if clipped * 100 > step {
-                return 0.0;
-            }
-            chunk.windows(2).map(|w| f64::from(w[1] - w[0]).powi(2)).sum()
+    (0..REGIONS)
+        .filter_map(|i| {
+            (i * chunks / REGIONS..(i + 1) * chunks / REGIONS)
+                .filter_map(|c| {
+                    let start = c * step + STAGGER * i;
+                    let window = &signal[start..start + need];
+                    let clipped = window.iter().filter(|s| s.abs() >= 0.999).count();
+                    if clipped * 100 > need {
+                        return None;
+                    }
+                    let score = window.windows(2).map(|w| f64::from(w[1] - w[0]).powi(2)).sum::<f64>();
+                    (score > 0.0).then_some((start, score))
+                })
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(start, _)| start)
         })
-        .collect();
-    Some(
-        (0..REGIONS)
-            .map(|i| {
-                let best = (i * quarter..(i + 1) * quarter).max_by(|a, b| score[*a].total_cmp(&score[*b])).unwrap_or(0);
-                best * step + STAGGER * i
-            })
-            .collect(),
-    )
+        .collect()
 }
 
-fn scan(signal: &[f32], need: usize, period: usize, curve: impl Fn(&[f32]) -> Vec<f64>) -> Option<Found> {
+fn scan(signal: &[f32], starts: &[usize], need: usize, period: usize, curve: impl Fn(&[f32]) -> Vec<f64>) -> Found {
     let mut total = vec![0f64; period];
     let mut regions_found = Vec::new();
-    for start in regions(signal, need)? {
-        let local = curve(&signal[start..start + need]);
+    for &start in starts {
+        let mut local = curve(&signal[start..start + need]);
+        if local.iter().all(|&x| x == local[0]) {
+            continue;
+        }
         // Offsets relative to the start of the signal, so that regions can be compared.
-        let rolled: Vec<f64> = (0..period).map(|i| local[(i + period - start % period) % period]).collect();
-        regions_found.push(dip(&rolled));
-        for (t, v) in total.iter_mut().zip(&rolled) {
-            *t += v / REGIONS as f64;
+        local.rotate_right(start % period);
+        regions_found.push(dip(&local));
+        for (t, v) in total.iter_mut().zip(&local) {
+            *t += v;
         }
     }
-    let (offset, iso) = dip(&total);
+    if regions_found.is_empty() {
+        return Found { iso: 0.0, agree: 0, regions: regions_found };
+    }
+    let (offset, sum) = dip(&total);
+    let iso = sum / regions_found.len() as f64;
     let agree = regions_found.iter().filter(|(o, _)| distance(*o, offset, period) <= 1).count();
-    Some(Found { iso, agree, regions: regions_found })
+    Found { iso, agree, regions: regions_found }
 }
 
 /// The largest number of regions that each show a clear dip (`ISO_REGION`) within one sample of
@@ -655,7 +675,7 @@ mod tests {
         let window = kbd(MDCT_SIZE, 4.0);
         let mdct = Mdct::new(&window);
         let x = pseudo_random(MDCT_SIZE, 7);
-        let mut scratch = MdctScratch::new();
+        let mut scratch = MdctScratch::new(&mdct);
         let fast = mdct.transform(&x, &mut scratch).to_vec();
         for k in [0, 1, 2, 100, 511, 512, 700, 1022, 1023] {
             let direct: f64 = (0..MDCT_SIZE)
@@ -689,8 +709,58 @@ mod tests {
     }
 
     #[test]
+    fn two_independent_grids_are_ranked_by_their_dips() {
+        let grid = |iso| Strength { iso, agree: 3, strong: 0 };
+        let mut scan = Scan { mp3: grid(0.8), kbd: grid(4.0), vorbis: grid(2.0), ..Scan::default() };
+        assert_eq!(scan.matches(), (Some(Codec::Aac), Some(Codec::Mp3)));
+        scan.mp3 = grid(5.0);
+        assert_eq!(scan.matches(), (Some(Codec::Mp3), Some(Codec::Aac)));
+        scan.mp3 = Strength::default();
+        assert_eq!(scan.matches(), (Some(Codec::Aac), None));
+    }
+
+    #[test]
     fn too_little_audio_is_no_grid() {
         assert_eq!(find(&vec![0.1; 10_000], &[]), None);
+    }
+
+    #[test]
+    fn silent_quarters_do_not_vote_for_offset_zero() {
+        let mut silent = vec![0.0; 44_100];
+        let scan = find(&silent, &[]).unwrap();
+        assert_eq!(scan, Scan::default());
+        silent[10] = 0.1;
+        assert_eq!(regions(&silent, MP3_NEED), [0]);
+        assert_eq!(regions(&silent, MDCT_NEED), [0]);
+    }
+
+    #[test]
+    fn region_selection_scores_only_the_analyzed_samples_including_the_last_chunk() {
+        let step = MDCT_NEED + STAGGER * REGIONS;
+        let mut signal = vec![0.0; 4 * step];
+        for i in 1..4 {
+            signal[i * step] = 0.1;
+        }
+        assert!(regions(&signal, MDCT_NEED).is_empty());
+        let mut signal = vec![0.0; 7 * step];
+        signal[6 * step + 3 * STAGGER] = 0.1;
+        assert_eq!(regions(&signal, MDCT_NEED), [6 * step + 3 * STAGGER]);
+    }
+
+    #[test]
+    fn a_flat_curve_neither_votes_nor_dilutes_the_other_dips() {
+        let mut signal = [0.0; 32];
+        signal[24] = 1.0;
+        let found = scan(&signal, &[0, 8, 16, 24], 8, 8, |segment| {
+            let mut curve = vec![0.012; 8];
+            if segment[0] == 0.0 {
+                curve[0] = 0.0;
+            }
+            curve
+        });
+        assert_eq!(found.agree, 3);
+        assert!((found.iso - 0.12).abs() < 1e-8);
+        assert!(Strength::of(&found, 8).is_grid());
     }
 
     /// A brick-wall low-pass, as steep as any mastering filter, leaves no grid: only an

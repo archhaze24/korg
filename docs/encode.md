@@ -10,22 +10,24 @@ mirrors the folder layout of the source.
 - Albums run one after another, the tracks of an album in parallel (`-j`, default: CPU cores minus 2).
 - Tags and artwork are kept. ReplayGain and encoder tags are dropped (the gain step writes new ones).
 - Embedded artwork that is too big is shrunk in the Opus file by the rules for `cover.jpg`
-  ([covers](covers.md)), and embedded PNG artwork becomes a JPEG. The FLAC itself is never modified.
+  ([covers](covers.md)). Embedded PNG artwork becomes a JPEG, except for the 32×32 PNG file icon.
+  The encode step leaves source audio and tags alone.
 - An Opus file whose duration differs from the FLAC by more than 0.1 s is an error.
   `--allow-duration-mismatch` makes it a warning.
 
 ## Which albums
 
-An album is skipped when its folder already exists in the destination; nothing else is checked. Delete the folder
-to encode the album again.
+An album is skipped when its destination folder contains a visible Opus or MP3 file and no
+`.korg-incomplete` marker. Empty folders and folders with only artwork or lyrics still need encoding.
+To encode an entire album again, move its old destination folder outside the library.
 
-The exception is an album that was not finished (Ctrl+C, a crash or a failed track). Its folder holds a
-`.korg-incomplete` file until every track is there, and the next run encodes only the missing tracks and deletes
-the temporary files a killed run left. `--dry-run` lists such albums.
+An interrupted or failed encode leaves the marker in place. The next run cleans up temporary encoder files
+and fills the gaps. Use `--dry-run` to see which albums would resume.
 
-Covers, `.lrc` files and booklets are copied for every album, skipped ones too.
+Even for skipped albums, source covers, `.lrc` files and booklets replace different copies in the
+destination. Keep any edits you want to preserve in the source.
 
-Changes to albums that are already encoded (retagged or replaced tracks) are found by [`korg check`](check.md).
+[`korg check`](check.md) compares tags and durations. It can miss a replacement rip of the same length.
 
 ## Long paths
 

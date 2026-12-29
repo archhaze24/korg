@@ -1,15 +1,21 @@
 # Where korg keeps its state
 
-What is encoded is read from the libraries themselves: an album counts as done when its destination folder exists
-without a `.korg-incomplete` file, and ReplayGain is in the tags of the tracks. After a run with errors,
-`<destination>/korg-report.json` lists them; a run without errors deletes it.
+An album counts as encoded when its destination folder has an Opus or MP3 file and no
+`.korg-incomplete` marker. Names starting with a dot are ignored. ReplayGain lives in the audio tags.
 
-Everything else is in a per-user folder: `~/Library/Application Support/korg` (macOS), `~/.local/state/korg`
-(Linux), `%LOCALAPPDATA%\korg` (Windows).
+A run that writes to the destination lists errors in `<destination>/korg-report.json`.
+The next successful run that writes there removes the report. Previews and read-only checks leave it alone.
 
-- `fakes-ok.json`: tracks marked with `korg fakes --mark-ok`. The only file here worth a backup.
-- `fakes-cache.json`: results of `korg fakes`; without it every FLAC is decoded again.
-- `lyrics-misses.json`: tracks LRCLIB had no lyrics for; without it they are looked up again.
-- `locks/`: keep two korgs off the same library; safe to delete while no korg runs.
-- `renames.json`: albums renamed for long paths ([gain](gain.md)). It is left behind only by a crash: run
-  `korg restore-names` before deleting it, or the albums keep their short names.
+## Per-user files
+
+Look in `~/Library/Application Support/korg` on macOS, `$XDG_STATE_HOME/korg` on Linux
+(default `~/.local/state/korg`) or `%LOCALAPPDATA%\korg` on Windows.
+
+- `fakes-ok.json` stores the tracks you marked with `korg fakes --mark-ok`. Back it up to keep those decisions.
+- `fakes-cache.json` stores FLAC analyses. Removing it makes the next scan decode every FLAC again.
+- `cd-skip-v1.json` lists FLACs that need no conversion with `run --cd-quality`.
+- `lyrics-misses.json` records tracks for which LRCLIB had no synced lyrics.
+- `locks/` prevents concurrent writes to the same library or one of its subfolders. The operating system releases
+  locks when the process exits. Lock files can remain on disk.
+- `renames.json` records temporary [ReplayGain renames](gain.md). If a run crashes, leave this file in place
+  and run `korg restore-names` to recover the original names.

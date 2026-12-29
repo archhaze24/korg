@@ -715,6 +715,7 @@ dependencies = [
  "uuid",
  "walkdir",
  "which",
+ "winapi-util",
 ]
 
 [[package]]
